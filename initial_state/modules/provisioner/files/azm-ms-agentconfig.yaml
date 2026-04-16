@@ -1,0 +1,25 @@
+## §28.3 — Azure Monitor Container Insights agent ConfigMap
+## Applied to kube-system by null_resource.msAgentConfig (§21).
+## Reference: https://learn.microsoft.com/en-us/azure/azure-monitor/containers/container-insights-agent-config
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: container-azm-ms-agentconfig
+  namespace: kube-system
+data:
+  schema-version: v1
+  config-version: "1.0.0"
+  log-data-collection-settings: |-
+    [log_collection_settings]
+       [log_collection_settings.stdout]
+          enabled = true
+          exclude_namespaces = []
+       [log_collection_settings.stderr]
+          enabled = true
+          exclude_namespaces = []
+       [log_collection_settings.env_var]
+          enabled = false
+       [log_collection_settings.enrich_container_logs]
+          enabled = false
+       [log_collection_settings.collect_all_kube_events]
+          enabled = false

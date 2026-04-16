@@ -1,0 +1,5 @@
+# Kubeconfigs written by az aks get-credentials
+.kube/
+
+# Shared Istio root CA — contains private key, never commit
+certs/

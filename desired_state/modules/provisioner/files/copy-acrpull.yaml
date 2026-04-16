@@ -1,0 +1,74 @@
+## §28.1 — Replicates the acrpull docker-registry secret from `default` to all
+## non-system namespaces every 5 minutes. Required when null_resource.clusterSecret
+## is enabled (var.enable_cluster_secret = true).
+##
+## Reads the secret from `default`, strips namespace metadata, and applies the
+## stripped secret into every non-system namespace.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: copy-acrpull
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: copy-acrpull
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: copy-acrpull
+subjects:
+  - kind: ServiceAccount
+    name: copy-acrpull
+    namespace: default
+roleRef:
+  kind: ClusterRole
+  name: copy-acrpull
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: copy-acrpull
+  namespace: default
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: copy-acrpull
+          restartPolicy: OnFailure
+          containers:
+            - name: copy
+              image: bitnami/kubectl:1.30
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  SRC=$(kubectl -n default get secret acrpull -o json \
+                    | sed 's/"namespace": "default"/"namespace": ""/' \
+                    | jq 'del(.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.ownerReferences,.metadata.annotations)')
+                  updated=0; unchanged=0; skipped=0
+                  for ns in $(kubectl get ns -o jsonpath='{.items[*].metadata.name}'); do
+                    case "$ns" in
+                      kube-*|default|istio-system|gatekeeper-system) skipped=$((skipped+1)); continue ;;
+                    esac
+                    echo "$SRC" | sed "s/\"namespace\": \"\"/\"namespace\": \"$ns\"/" \
+                      | kubectl apply -f - >/dev/null && updated=$((updated+1)) || unchanged=$((unchanged+1))
+                  done
+                  echo "updated=$updated unchanged=$unchanged skipped=$skipped"

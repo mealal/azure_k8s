@@ -1,0 +1,36 @@
+# Terraform
+**/.terraform/
+**/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+tfplan.out
+crash.log
+crash.*.log
+
+# Local overrides
+*.tfvars.local
+*.auto.tfvars.local
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Provisioner working dirs
+**/provisioner/.kube/
+**/provisioner/.tls/
+
+# Istio kubeconfigs
+**/istio-multicluster/.kube/
+
+# MongoDB module working dirs
+**/mongodb/ops-manager/.work/
+**/mongodb/cluster/.work/
+
+# Claude Code
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db

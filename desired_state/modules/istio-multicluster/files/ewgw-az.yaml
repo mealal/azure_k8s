@@ -1,0 +1,35 @@
+# East-west gateway values for the Arizona cluster (network-az).
+# Used by: helm upgrade --install istio-eastwestgateway <chart> --values ewgw-az.yaml
+#
+# networkGateway causes the chart to inject ISTIO_META_REQUESTED_NETWORK_VIEW=network-az
+# automatically. ISTIO_META_ROUTER_MODE=sni-dnat enables SNI-based routing so
+# the gateway can forward cross-cluster traffic to the correct upstream pod via
+# the target cluster's east-west gateway without terminating TLS.
+name: istio-eastwestgateway
+networkGateway: "network-az"
+env:
+  ISTIO_META_ROUTER_MODE: "sni-dnat"
+labels:
+  istio: eastwestgateway
+  "topology.istio.io/network": "network-az"
+replicaCount: 1
+autoscaling:
+  enabled: false
+service:
+  ports:
+    - name: status-port
+      port: 15021
+      targetPort: 15021
+      protocol: TCP
+    - name: tls
+      port: 15443
+      targetPort: 15443
+      protocol: TCP
+    - name: tls-istiod
+      port: 15012
+      targetPort: 15012
+      protocol: TCP
+    - name: tls-webhook
+      port: 15017
+      targetPort: 15017
+      protocol: TCP
