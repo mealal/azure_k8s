@@ -61,7 +61,7 @@ variable "om_admin_username" {
 }
 
 variable "om_admin_password" {
-  description = "OM admin password. Must meet OM complexity requirements."
+  description = "OM admin password."
   type        = string
   sensitive   = true
   default     = "Admin1234!"
@@ -124,9 +124,9 @@ variable "az_om_members" {
 }
 
 variable "om_memory" {
-  description = "Memory request+limit for each Ops Manager pod. OM 8.x JVM needs ~6-8 GiB; default 5 GiB OOMKills under load."
+  description = "Memory request+limit for each Ops Manager pod. OM 8.x JVM needs ~6-8 GiB for production; 4Gi works for POC with single-node clusters."
   type        = string
-  default     = "8Gi"
+  default     = "3Gi"
 }
 
 variable "tx_appdb_members" {
@@ -139,4 +139,52 @@ variable "az_appdb_members" {
   description = "Number of AppDB replica set members in AZ."
   type        = number
   default     = 2
+}
+
+# -----------------------------------------------------------------------------
+# TLS — optional, generates self-signed CA + leaf certs at apply time
+# -----------------------------------------------------------------------------
+
+variable "enable_tls" {
+  description = "Enable TLS for OM, AppDB, and generate certs for downstream RS."
+  type        = bool
+  default     = false
+}
+
+variable "tls_cert_prefix" {
+  description = "certsSecretPrefix for MCK TLS. Secret names: <prefix>-<cr-name>-cert."
+  type        = string
+  default     = "mongodb"
+}
+
+variable "tls_organization" {
+  description = "Organization field in TLS certificate subjects."
+  type        = string
+  default     = "MongoDB POC"
+}
+
+variable "tls_validity_hours" {
+  description = "Validity period for generated TLS certificates (hours)."
+  type        = number
+  default     = 87600
+}
+
+variable "rs_names" {
+  description = "Downstream MongoDBMultiCluster CR names that need cert secrets. Each gets <prefix>-<name>-cert secret + <name>-ca ConfigMap."
+  type        = list(string)
+  default     = []
+}
+
+variable "ca_cert_pem" {
+  description = "PEM-encoded CA certificate (generated at environment level)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "ca_private_key_pem" {
+  description = "PEM-encoded CA private key (generated at environment level)."
+  type        = string
+  default     = ""
+  sensitive   = true
 }

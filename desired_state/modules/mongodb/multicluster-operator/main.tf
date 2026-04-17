@@ -507,5 +507,49 @@ resource "helm_release" "operator" {
     kubernetes_secret.mc_kubeconfig,
     kubernetes_config_map.member_list,
     kubernetes_role_binding.member_appdb,
+    kubernetes_config_map.om_ca,
   ]
+}
+
+# Patch operator deployment to mount the CA ConfigMap. Runs immediately after
+# Helm install (API is quiet — no rate limiting). The ConfigMap already exists
+# (created by tls.tf above). Uses server_side_apply for atomic merge.
+resource "kubectl_manifest" "operator_ca_patch" {
+  count    = var.enable_tls ? 1 : 0
+  provider = kubectl.operator
+
+  yaml_body = yamlencode({
+    apiVersion = "apps/v1"
+    kind       = "Deployment"
+    metadata = {
+      name      = "mongodb-kubernetes-operator"
+      namespace = var.operator_namespace
+    }
+    spec = {
+      template = {
+        spec = {
+          volumes = [
+            { name = "kube-config-volume", secret = { secretName = var.kubeconfig_secret_name } },
+            { name = "om-ca", configMap = { name = "${var.om_name}-ca" } },
+          ]
+          containers = [{
+            name = "mongodb-kubernetes-operator"
+            env = [
+              { name = "SSL_CERT_FILE", value = "/etc/ssl/certs/om-ca.pem" },
+            ]
+            volumeMounts = [
+              { name = "kube-config-volume", mountPath = "/etc/config/kubeconfig" },
+              { name = "om-ca", mountPath = "/etc/ssl/certs/om-ca.pem", subPath = "ca-pem", readOnly = true },
+            ]
+          }]
+        }
+      }
+    }
+  })
+
+  server_side_apply = true
+  force_conflicts   = true
+  wait_for_rollout  = true
+
+  depends_on = [helm_release.operator]
 }

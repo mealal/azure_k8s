@@ -21,7 +21,7 @@ locals {
       name      = var.rs_name
       namespace = var.namespace
     }
-    spec = {
+    spec = merge({
       version     = var.mongodb_version
       type        = "ReplicaSet"
       credentials = "${var.rs_name}-credentials"
@@ -44,7 +44,17 @@ locals {
           ]
         },
       ]
-    }
+    }, jsondecode(var.enable_tls ? jsonencode({
+      security = {
+        certsSecretPrefix = var.tls_cert_prefix
+        tls               = { ca = var.tls_ca_configmap_name }
+        authentication    = { enabled = true, modes = ["SCRAM"] }
+      }
+    }) : jsonencode({
+      security = {
+        authentication = { enabled = true, modes = ["SCRAM"] }
+      }
+    })))
   }
 }
 
@@ -52,19 +62,6 @@ locals {
 # OM URL discovery + OM admin API key read
 # -----------------------------------------------------------------------------
 
-data "kubernetes_service" "om_external" {
-  provider = kubernetes.member
-
-  metadata {
-    name      = var.om_external_svc_name
-    namespace = var.namespace
-  }
-
-  # Defer until OM CR has been applied so the MCK-managed external Service
-  # exists before we read it. Without this the data source evaluates at plan
-  # time and fails with "status is null".
-  depends_on = [terraform_data.om_gate]
-}
 
 resource "terraform_data" "om_gate" {
   input = var.om_applied_anchor
@@ -82,7 +79,13 @@ data "kubernetes_secret" "om_admin_key" {
 }
 
 locals {
-  om_url = "http://${data.kubernetes_service.om_external.status[0].load_balancer[0].ingress[0].ip}:${var.om_external_svc_port}"
+  om_protocol = var.enable_tls ? "https" : "http"
+  om_port     = var.enable_tls ? 8443 : 8080
+  # MCK agents (inside cluster) use internal DNS
+  om_url_internal = "${local.om_protocol}://ops-manager-svc.${var.namespace}.svc.cluster.local:${local.om_port}"
+  om_url_external = var.om_url != "" ? var.om_url : local.om_url_internal
+  # ConfigMap baseUrl: always internal DNS for agents
+  om_url = local.om_url_internal
 }
 
 # -----------------------------------------------------------------------------
@@ -94,9 +97,10 @@ data "external" "om_org" {
   program = ["bash", "${path.module}/scripts/discover_org.sh"]
 
   query = {
-    om_url   = local.om_url
-    pub_key  = data.kubernetes_secret.om_admin_key.data["publicKey"]
-    priv_key = data.kubernetes_secret.om_admin_key.data["privateKey"]
+    om_url     = var.om_url != "" ? var.om_url : local.om_url_external
+    pub_key    = data.kubernetes_secret.om_admin_key.data["publicKey"]
+    priv_key   = data.kubernetes_secret.om_admin_key.data["privateKey"]
+    tls_verify = var.enable_tls ? "false" : ""
   }
 }
 
@@ -126,11 +130,14 @@ resource "kubernetes_config_map" "rs_om_config" {
     namespace = var.namespace
   }
 
-  data = {
+  data = merge({
     baseUrl     = local.om_url
     orgId       = data.external.om_org.result["org_id"]
     projectName = var.rs_name
-  }
+  }, var.enable_tls ? {
+    sslMMSCAConfigMap                      = var.tls_ca_configmap_name
+    sslRequireValidMMSServerCertificates   = "true"
+  } : {})
 }
 
 # -----------------------------------------------------------------------------
@@ -145,5 +152,61 @@ resource "kubectl_manifest" "rs" {
   depends_on = [
     kubernetes_secret.rs_credentials,
     kubernetes_config_map.rs_om_config,
+  ]
+}
+
+# -----------------------------------------------------------------------------
+# Test DB user (SCRAM) — MongoDBUser CRD + password Secret
+# -----------------------------------------------------------------------------
+
+resource "random_password" "test_user" {
+  length  = 24
+  special = false
+}
+
+resource "kubernetes_secret" "test_user_password" {
+  provider = kubernetes.operator
+
+  metadata {
+    name      = "${var.rs_name}-test-user-password"
+    namespace = var.namespace
+  }
+
+  data = {
+    password = random_password.test_user.result
+  }
+}
+
+resource "kubectl_manifest" "test_user" {
+  provider = kubectl.operator
+
+  yaml_body = yamlencode({
+    apiVersion = "mongodb.com/v1"
+    kind       = "MongoDBUser"
+    metadata = {
+      name      = "${var.rs_name}-test-user"
+      namespace = var.namespace
+    }
+    spec = {
+      username = "testuser"
+      db       = "admin"
+      passwordSecretKeyRef = {
+        name = "${var.rs_name}-test-user-password"
+        key  = "password"
+      }
+      mongodbResourceRef = {
+        name = var.rs_name
+        namespace = var.namespace
+      }
+      roles = [
+        { db = "admin", name = "readWriteAnyDatabase" },
+        { db = "admin", name = "clusterMonitor" },
+      ]
+    }
+  })
+
+  depends_on = [
+    kubectl_manifest.rs,
+    kubernetes_secret.test_user_password,
   ]
 }

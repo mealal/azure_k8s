@@ -58,14 +58,19 @@ output "ops_manager_namespace" {
   value = module.ops_manager.om_namespace
 }
 
-output "frontdoor_hostname" {
-  description = "Public FQDN of the Front Door endpoint."
-  value       = module.front_door.frontdoor_hostname
+output "traffic_manager_fqdn" {
+  description = "Global DNS FQDN for OM via Traffic Manager."
+  value       = azurerm_traffic_manager_profile.om.fqdn
 }
 
-output "frontdoor_profile_name" {
-  description = "Front Door profile name."
-  value       = module.front_door.profile_name
+output "appgw_tx_ip" {
+  description = "TX Application Gateway public IP."
+  value       = module.appgw_tx.public_ip
+}
+
+output "appgw_az_ip" {
+  description = "AZ Application Gateway public IP."
+  value       = module.appgw_az.public_ip
 }
 
 output "test_rs_name" {
@@ -78,12 +83,3 @@ output "test_rs_namespace" {
   value       = module.test_rs.rs_namespace
 }
 
-output "az_node_ip" {
-  description = "AZ cluster node IP used as next-hop for cross-cluster pod routing."
-  value       = local.az_node_ip
-}
-
-output "tx_node_ip" {
-  description = "TX cluster node IP used as next-hop for cross-cluster pod routing."
-  value       = local.tx_node_ip
-}

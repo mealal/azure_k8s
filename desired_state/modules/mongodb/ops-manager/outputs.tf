@@ -13,3 +13,36 @@ output "om_id" {
   value       = kubectl_manifest.ops_manager.id
 }
 
+output "om_tls_enabled" {
+  description = "Whether TLS is enabled on OM/AppDB."
+  value       = var.enable_tls
+}
+
+output "tls_cert_prefix" {
+  description = "certsSecretPrefix used for MCK TLS secrets."
+  value       = var.enable_tls ? var.tls_cert_prefix : null
+}
+
+output "rs_ca_configmap_names" {
+  description = "Map of RS name → CA ConfigMap name for downstream modules."
+  value       = { for name in var.rs_names : name => "${name}-ca" if var.enable_tls }
+}
+
+output "ca_cert_pem" {
+  description = "PEM-encoded CA certificate (for App Gateway trusted root)."
+  value       = var.enable_tls ? var.ca_cert_pem : null
+  sensitive   = true
+}
+
+output "frontend_cert_pem" {
+  description = "PEM-encoded frontend certificate for App Gateway HTTPS listener."
+  value       = var.enable_tls ? tls_locally_signed_cert.frontend[0].cert_pem : null
+  sensitive   = true
+}
+
+output "frontend_key_pem" {
+  description = "PEM-encoded frontend private key for App Gateway HTTPS listener."
+  value       = var.enable_tls ? tls_private_key.frontend[0].private_key_pem : null
+  sensitive   = true
+}
+

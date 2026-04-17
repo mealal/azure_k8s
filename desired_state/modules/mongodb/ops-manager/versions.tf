@@ -12,5 +12,9 @@ terraform {
       version               = "~> 2.0"
       configuration_aliases = [kubectl.operator, kubectl.member]
     }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
   }
 }

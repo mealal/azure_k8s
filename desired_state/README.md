@@ -1,6 +1,6 @@
 # Multi-Region AKS + MongoDB Deployment Guide
 
-Deploy a multi-region AKS platform with MongoDB Ops Manager, cross-cluster Istio service mesh, and Azure Front Door from scratch.
+Deploy a multi-region AKS platform with MongoDB Ops Manager, cross-cluster Istio service mesh, and Application Gateway + Traffic Manager from scratch.
 
 ## Prerequisites
 
@@ -10,6 +10,10 @@ Deploy a multi-region AKS platform with MongoDB Ops Manager, cross-cluster Istio
 | Azure CLI | 2.85 | `az version` |
 | Helm | 3.13 | `helm version` |
 | kubectl | 1.30 | `kubectl version --client` |
+| openssl | 3.x | `openssl version` |
+| python | 3.x | `python --version` |
+
+All tools must be on PATH. On Windows with winget installs, see [Windows PATH workaround](#windows-path-workaround).
 
 ```bash
 az login
@@ -19,24 +23,31 @@ az account set --subscription "<YOUR_SUBSCRIPTION_ID>"
 ## Architecture
 
 ```
-                    Azure Front Door
-                   /                \
-          AKS Texas (TX)       AKS Arizona (AZ)
-         southcentralus           westus3
-        +-----------------+  +-----------------+
-        | MCK Operator    |  |                 |
-        | OM Pod (1)      |  | OM Pod (1)      |
-        | AppDB x3        |  | AppDB x2        |
-        |   1 SEC, 2 RO   |  |   PRIMARY + SEC |
-        | test-rs x3      |  | test-rs x2      |
-        |   1 SEC, 2 RO   |  |   PRIMARY + SEC |
-        | Istio (istiod)  |  | Istio (istiod)  |
-        | EW Gateway      |  | EW Gateway      |
-        +-----------------+  +-----------------+
-               VNet Peering (allow_forwarded_traffic)
+                Traffic Manager (DNS failover)
+               /                              \
+      App Gateway TX                   App Gateway AZ
+      (HTTPS :443)                     (HTTPS :443)
+           |                                |
+    Internal LB (10.50.x)          Internal LB (10.40.x)
+           |                                |
+      AKS Texas (TX)                AKS Arizona (AZ)
+     southcentralus                    westus3
+    +-----------------+          +-----------------+
+    | MCK Operator    |          |                 |
+    | OM Pod (1)      |          | OM Pod (1)      |
+    | AppDB x3        |          | AppDB x2        |
+    |   1 SEC, 2 RO   |          |   PRIMARY + SEC |
+    | test-rs x3      |          | test-rs x2      |
+    |   1 SEC, 2 RO   |          |   PRIMARY + SEC |
+    | Istio (istiod)  |          | Istio (istiod)  |
+    | EW Gateway      |          | EW Gateway      |
+    +-----------------+          +-----------------+
+           VNet Peering (allow_forwarded_traffic)
 ```
 
 PRIMARY lives in AZ. If AZ goes down, TX operator promotes RO members.
+
+HTTPS-only: no HTTP listeners, no direct OM IP access. All external access via Traffic Manager FQDN through Application Gateways.
 
 ## Deployment Order
 
@@ -105,7 +116,7 @@ Save `resource_group_name`, `storage_account_name`, and `container_name`. Update
 
 ## Step 2: Foundations (run in parallel)
 
-Creates Resource Groups, VNets, Subnets, Key Vaults, and Log Analytics in each region.
+Creates Resource Groups, VNets, Subnets (AKS + App Gateway), Key Vaults, and Log Analytics in each region.
 
 ### Foundation AZ (Arizona / westus3)
 
@@ -162,7 +173,7 @@ Takes ~30 seconds.
 
 ## Step 4: Multi-Region Dev Environment
 
-Deploys everything: AKS clusters, cross-cluster pod routes, Istio multi-primary, MongoDB operator, Ops Manager with AppDB, Front Door, and the test ReplicaSet.
+Deploys everything: AKS clusters, cross-cluster pod routes, Istio multi-primary, MongoDB operator, Ops Manager with AppDB, Application Gateways, Traffic Manager, and the test ReplicaSet with SCRAM auth.
 
 ```bash
 cd environments/multi-region-dev/
@@ -175,20 +186,30 @@ terraform init \
 terraform apply -auto-approve
 ```
 
-**Expected duration: 30-45 minutes.** The longest part is `wait_for status.opsManager.phase = Running` (OM bootstrap takes 15-25 min after AppDB RS forms).
+**Expected duration: 25-35 minutes.** The longest part is `wait_for status.opsManager.phase = Running` (OM bootstrap takes 8-15 min after AppDB RS forms).
 
 ### What happens during apply
 
 | Phase | Duration | What |
 |-------|----------|------|
-| AKS clusters | ~8 min | Two AKS clusters (TX + AZ) in parallel |
-| Pod routing | ~1 min | UDR routes for cross-cluster pod CIDRs |
-| Provisioners | ~2 min | Kubeconfigs, RBAC |
-| Istio | ~3 min | CRDs, istiod, east-west gateways, remote secrets, cacerts |
-| MCK operator | ~2 min | Helm install, multi-cluster RBAC, namespace setup |
-| Ops Manager CR | ~20 min | AppDB RS forms cross-cluster via Istio, OM bootstraps, `wait_for` blocks until Running |
-| Front Door | ~2 min | CDN profile, origins, endpoint |
-| test_rs | ~1 min | MongoDBMultiCluster CR applied |
+| AKS clusters | ~5 min | Two AKS clusters (TX + AZ) in parallel, Network Contributor role on subnets |
+| Provisioners | ~1 min | Kubeconfigs, RBAC |
+| Istio | ~2 min | CRDs, istiod, east-west gateways, remote secrets, cacerts |
+| MCK operator | ~1 min | Helm install, CA ConfigMap, operator CA patch, multi-cluster RBAC |
+| Ops Manager CR | ~10 min | AppDB RS forms cross-cluster via Istio, OM bootstraps, `wait_for` blocks until Running |
+| Internal LBs | ~3 min | Per-pod LoadBalancer services + 180s wait for Azure IP assignment |
+| App Gateways | ~7 min | Two Application Gateways (HTTPS, self-signed CA backend trust) |
+| Traffic Manager | ~1 min | DNS profile + endpoints pointing to App GW public IPs |
+| test_rs | ~1 min | MongoDBMultiCluster CR + MongoDBUser (SCRAM) applied |
+
+### Automated deploy script
+
+Alternatively, use the deploy script which handles init + backend config + parallel foundations:
+
+```bash
+cd desired_state/
+bash deploy.sh
+```
 
 ---
 
@@ -199,14 +220,14 @@ After `terraform apply` completes:
 ```bash
 # Get kubeconfigs
 az aks get-credentials -g rg-poc-tx -n aks-poc-tx --file /tmp/tx.kubeconfig --overwrite-existing
-az aks get-credentials -g rg-poc-dev -n aks-poc-az --file /tmp/az.kubeconfig --overwrite-existing
+az aks get-credentials -g rg-poc-az -n aks-poc-az --file /tmp/az.kubeconfig --overwrite-existing
 ```
 
 ### Check deployment phases
 
 ```bash
 export KUBECONFIG=/tmp/tx.kubeconfig
-kubectl -n mongodb get om,mdbmc
+kubectl -n mongodb get opsmanagers,mongodbmulticluster
 ```
 
 Expected:
@@ -255,19 +276,15 @@ Expected: `1`
 
 ### Access Ops Manager UI
 
-Via cluster LoadBalancer IPs (direct):
+Via Traffic Manager (HTTPS only):
 ```bash
-# Get LB IPs from kubectl
-export KUBECONFIG=/tmp/tx.kubeconfig
-kubectl -n mongodb get svc ops-manager-svc-ext -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
-# Open: http://<IP>:8080
+terraform output traffic_manager_fqdn
+# Open: https://poc-om.trafficmanager.net
 ```
 
-Via Azure Front Door (port 80, Front Door proxies to backend :8080):
-```bash
-terraform output frontdoor_hostname
-# Open: http://<hostname>
-```
+Credentials: `admin@mongodb.local` / `Admin1234!`
+
+> Direct OM pod IPs are not exposed. All external access goes through Application Gateway (HTTPS :443) → internal LB → OM pod (:8443).
 
 ---
 
@@ -298,10 +315,12 @@ Bootstrap state storage (`rg-poc-tfstate`) is intentionally kept.
 |-----------|------|--------|
 | AZ VNet | `10.40.0.0/16` | westus3 |
 | AZ AKS Subnet | `10.40.0.0/22` | westus3 |
+| AZ App GW Subnet | `10.40.5.0/24` | westus3 |
 | AZ Pod CIDR | `10.244.0.0/16` | westus3 |
 | AZ Service CIDR | `10.0.0.0/16` | westus3 |
 | TX VNet | `10.50.0.0/16` | southcentralus |
 | TX AKS Subnet | `10.50.0.0/22` | southcentralus |
+| TX App GW Subnet | `10.50.5.0/24` | southcentralus |
 | TX Pod CIDR | `10.245.0.0/16` | southcentralus |
 | TX Service CIDR | `10.1.0.0/16` | southcentralus |
 
@@ -318,7 +337,7 @@ AZ (westus3)     — 2 voting members, priority 5  → PRIMARY lives here
 TX (southcentral) — 1 voting member (priority 1) + 2 read-only (priority 0, votes 0)
 ```
 
-Total voting members: 3 (AZ×2 + TX×1). Quorum = 2.
+Total voting members: 3 (AZ x2 + TX x1). Quorum = 2.
 
 ### Verify topology
 
@@ -432,6 +451,56 @@ On a **fresh deploy from scratch**, this staging is not needed — the RS is ini
 
 ---
 
+## TLS
+
+TLS is enabled by default (`enable_tls = true` in `environments/multi-region-dev/main.tf`). Terraform generates all certificates automatically at apply time using the `tls` provider — no manual cert generation needed.
+
+### What gets encrypted
+
+- Ops Manager application (HTTPS on port 8443)
+- AppDB replica set members (mongod-to-mongod TLS)
+- test_rs replica set members (mongod-to-mongod TLS)
+- Application Gateway frontend (HTTPS on port 443, PFX cert)
+- Application Gateway to OM backend (HTTPS with trusted root CA)
+
+### Certificate architecture
+
+A single self-signed CA (RSA 4096, 10-year validity) is generated in the MCK operator module. Four leaf certificates are signed by this CA:
+
+| Certificate | Secret name | SANs |
+|-------------|-------------|------|
+| OM application | `mongodb-ops-manager-cert` | `*.mongodb.svc.cluster.local` |
+| AppDB | `mongodb-ops-manager-db-cert` | `*.mongodb.svc.cluster.local` |
+| test_rs | `mongodb-test-rs-cert` | `*.mongodb.svc.cluster.local` |
+| App GW frontend | (PFX, inline) | `*.trafficmanager.net`, `*.cloudapp.azure.com` |
+
+CA ConfigMaps: `ops-manager-ca`, `ops-manager-appdb-ca`, `test-rs-ca` (all contain the same CA PEM).
+
+The CA is also injected into the MCK operator deployment via `SSL_CERT_FILE` so the operator trusts OM's self-signed certificate.
+
+Application Gateways use `trusted_root_certificate` with the CA PEM to validate backend OM pods.
+
+### Agent binary download
+
+With self-signed TLS, OM agents can't verify the OM server cert when downloading MongoDB binaries. The configuration sets `automation.versions.source = "hybrid"` so agents download binaries from `packages.mongodb.org` (trusted CA) instead of from OM.
+
+### Certificate rotation
+
+```bash
+# Taint the CA to regenerate all certs on next apply
+cd environments/multi-region-dev/
+terraform taint 'module.mongodb_multicluster_operator.tls_self_signed_cert.ca[0]'
+terraform apply
+```
+
+MCK performs a rolling restart when cert secrets are updated.
+
+### Disabling TLS
+
+Set `enable_tls = false` in `environments/multi-region-dev/main.tf` and re-apply. OM reverts to HTTP on port 8080.
+
+---
+
 ## Customization
 
 ### Variables to change per environment
@@ -442,11 +511,25 @@ On a **fresh deploy from scratch**, this staging is not needed — the RS is ini
 | `prefix` | All `terraform.tfvars` | Resource naming prefix |
 | `location` / `region_short` | Foundation tfvars | Azure regions |
 | `node_size` | `environments/multi-region-dev/terraform.tfvars` | AKS VM SKU |
-| `om_memory` | `modules/mongodb/ops-manager/variables.tf` | OM pod memory (default 8Gi) |
+| `om_memory` | `modules/mongodb/ops-manager/variables.tf` | OM pod memory (default 3Gi) |
 | `om_version` | `modules/mongodb/ops-manager/variables.tf` | Ops Manager version |
 | `appdb_version` | `modules/mongodb/ops-manager/variables.tf` | AppDB MongoDB version |
 | `mongodb_version` | `modules/mongodb/multicluster-rs/variables.tf` | test_rs MongoDB version |
 
 ### Windows PATH workaround
 
-If Helm is installed via winget, update `helm_extra_path_dir` in `environments/multi-region-dev/terraform.tfvars` to point to your Helm binary directory.
+On Windows with winget-installed tools, `terraform` and `helm` may not be on PATH in bash sessions.
+
+**For deploy.sh**: Set environment variables before running:
+```bash
+export TERRAFORM_DIR="/c/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/Hashicorp.Terraform_Microsoft.Winget.Source_8wekyb3d8bbwe"
+export HELM_DIR="/c/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/Helm.Helm_Microsoft.Winget.Source_8wekyb3d8bbwe/windows-amd64"
+bash deploy.sh
+```
+
+**For Terraform provisioners**: Set `helm_extra_path_dir` in `environments/multi-region-dev/terraform.tfvars`:
+```hcl
+helm_extra_path_dir = "/c/Users/<you>/AppData/Local/.../Helm.Helm_.../windows-amd64"
+```
+
+If `terraform` and `helm` are already on PATH (e.g., Linux, macOS, or added to system PATH), no configuration is needed.

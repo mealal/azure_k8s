@@ -39,3 +39,13 @@ resource "azurerm_role_assignment" "aks_uai_subnet_network_contributor" {
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_user_assigned_identity.aks[0].principal_id
 }
+
+# System-assigned identity needs Network Contributor on the subnet for internal
+# load balancers when using kubenet with a custom VNet.
+resource "azurerm_role_assignment" "aks_system_subnet_network_contributor" {
+  count = local.identity_type == "SystemAssigned" ? 1 : 0
+
+  scope                = var.node_snet_id
+  role_definition_name = "Network Contributor"
+  principal_id         = azurerm_kubernetes_cluster.aks.identity[0].principal_id
+}

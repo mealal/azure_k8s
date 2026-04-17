@@ -17,8 +17,10 @@
 data "azurerm_client_config" "current" {}
 
 locals {
-  base = "${var.prefix}-${var.environment}"
+  base = "${var.prefix}-${var.region_short}"
   tags = merge(var.tags, {
+    region      = var.location
+    region_tag  = var.region_short
     environment = var.environment
     prefix      = var.prefix
   })
@@ -54,6 +56,13 @@ resource "azurerm_subnet" "private_endpoints" {
   resource_group_name  = azurerm_resource_group.platform.name
   virtual_network_name = azurerm_virtual_network.platform.name
   address_prefixes     = [var.pe_subnet_cidr]
+}
+
+resource "azurerm_subnet" "appgw" {
+  name                 = "snet-${local.base}-appgw"
+  resource_group_name  = azurerm_resource_group.platform.name
+  virtual_network_name = azurerm_virtual_network.platform.name
+  address_prefixes     = [var.appgw_subnet_cidr]
 }
 
 # -----------------------------------------------------------------------------

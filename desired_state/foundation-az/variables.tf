@@ -15,6 +15,12 @@ variable "prefix" {
   default     = "poc"
 }
 
+variable "region_short" {
+  description = "Short region tag for resource naming (az / tx)."
+  type        = string
+  default     = "az"
+}
+
 variable "environment" {
   description = "Environment short name (dev, stg, prd)."
   type        = string
@@ -42,6 +48,12 @@ variable "pe_subnet_cidr" {
   description = "Subnet CIDR for private endpoints (Key Vault, Storage, Redis later)."
   type        = string
   default     = "10.40.4.0/24"
+}
+
+variable "appgw_subnet_cidr" {
+  description = "Subnet CIDR for Application Gateway (requires dedicated /24+)."
+  type        = string
+  default     = "10.40.5.0/24"
 }
 
 variable "tags" {

@@ -86,3 +86,27 @@ variable "member_cluster_ca_certificate" {
   type        = string
   sensitive   = true
 }
+
+variable "enable_tls" {
+  description = "Generate TLS CA and create ConfigMap for OM. The operator Helm release is configured to trust this CA."
+  type        = bool
+  default     = false
+}
+
+variable "om_name" {
+  description = "OpsManager CR name (used for CA ConfigMap naming)."
+  type        = string
+  default     = "ops-manager"
+}
+
+variable "tls_organization" {
+  description = "Organization field in CA certificate subject."
+  type        = string
+  default     = "MongoDB POC"
+}
+
+variable "tls_validity_hours" {
+  description = "CA certificate validity (hours)."
+  type        = number
+  default     = 87600
+}

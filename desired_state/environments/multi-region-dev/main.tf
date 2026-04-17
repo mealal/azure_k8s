@@ -12,7 +12,7 @@
 #   - Phase D: enable Istio multi-primary (modify provisioner)
 #   - Phase E: add MongoDB operator in Texas (control plane)
 #   - Phase F: add multi-cluster OpsManager
-#   - Phase G: add Front Door
+#   - Phase G: Application Gateway + Traffic Manager (HTTPS-only)
 #   - Phase H: add multi-cluster MongoDB test cluster
 #
 # Each phase modifies THIS env file rather than spawning new dirs, so the env
@@ -46,6 +46,14 @@ data "terraform_remote_state" "foundation_tx" {
 }
 
 locals {
+  mongodb_ns     = "mongodb"
+  cluster_tx     = "${var.prefix}-tx"
+  cluster_az     = "${var.prefix}-az"
+  om_name        = "ops-manager"
+  om_port        = 8443
+  tx_aks_subnet  = data.terraform_remote_state.foundation_tx.outputs.aks_subnet_name
+  az_aks_subnet  = data.terraform_remote_state.foundation_az.outputs.aks_subnet_name
+
   common_tags = {
     managed_by  = "terraform"
     environment = var.environment
@@ -158,76 +166,9 @@ module "aks_tx" {
   tags = merge(local.common_tags, { region = "tx", region_long = "southcentralus" })
 }
 
-# -----------------------------------------------------------------------------
-# Phase C (supplement) — Cross-cluster pod CIDR routes
-#
-# kubenet AKS: each cluster's UDR table only has routes for its OWN nodes'
-# pod CIDRs. For TX pods to reach AZ pod IPs (and vice versa) via the VNet
-# peering, each cluster's route table needs an entry pointing to the PEER
-# cluster's node.
-#
-# We derive the next-hop node IP by reading the AKS-managed route for the
-# local pod CIDR (e.g. "10.244.0.0/24 → 10.40.0.4" in the AZ route table)
-# rather than hard-coding it, so the routes survive node replacement.
-# -----------------------------------------------------------------------------
-
-# List the route tables in each AKS-managed resource group (one per cluster).
-data "azurerm_resources" "az_route_tables" {
-  resource_group_name = module.aks_az.node_resource_group
-  type                = "Microsoft.Network/routeTables"
-}
-
-data "azurerm_resources" "tx_route_tables" {
-  resource_group_name = module.aks_tx.node_resource_group
-  type                = "Microsoft.Network/routeTables"
-}
-
-# Read the full route table so we can extract the AKS-managed node-IP entries.
-data "azurerm_route_table" "az_rt" {
-  name                = data.azurerm_resources.az_route_tables.resources[0].name
-  resource_group_name = module.aks_az.node_resource_group
-}
-
-data "azurerm_route_table" "tx_rt" {
-  name                = data.azurerm_resources.tx_route_tables.resources[0].name
-  resource_group_name = module.aks_tx.node_resource_group
-}
-
-locals {
-  # AKS creates one route per node: "<pod_cidr_block> → <node_ip>".
-  # Pick the next-hop IP from the first route whose prefix starts with the
-  # expected pod-CIDR octet. For a single-node cluster this is unambiguous.
-  az_node_ip = one([
-    for r in data.azurerm_route_table.az_rt.route :
-    r.next_hop_in_ip_address
-    if startswith(r.address_prefix, "10.244.")
-  ])
-  tx_node_ip = one([
-    for r in data.azurerm_route_table.tx_rt.route :
-    r.next_hop_in_ip_address
-    if startswith(r.address_prefix, "10.245.")
-  ])
-}
-
-# Route: TX nodes → AZ pod CIDR via AZ node
-resource "azurerm_route" "tx_to_az_pods" {
-  name                   = "aks-poc-az-pod-cidr"
-  resource_group_name    = module.aks_tx.node_resource_group
-  route_table_name       = data.azurerm_resources.tx_route_tables.resources[0].name
-  address_prefix         = "10.244.0.0/24"
-  next_hop_type          = "VirtualAppliance"
-  next_hop_in_ip_address = local.az_node_ip
-}
-
-# Route: AZ nodes → TX pod CIDR via TX node
-resource "azurerm_route" "az_to_tx_pods" {
-  name                   = "aks-poc-tx-pod-cidr"
-  resource_group_name    = module.aks_az.node_resource_group
-  route_table_name       = data.azurerm_resources.az_route_tables.resources[0].name
-  address_prefix         = "10.245.0.0/24"
-  next_hop_type          = "VirtualAppliance"
-  next_hop_in_ip_address = local.tx_node_ip
-}
+# CA is now generated inside the multicluster-operator module (tls.tf).
+# The operator Helm release mounts the CA ConfigMap at install time.
+# CA cert+key are passed to ops_manager via module outputs.
 
 # -----------------------------------------------------------------------------
 # Phase C — Provisioner per cluster (kubeconfig + ms_agent_config only for now)
@@ -315,11 +256,12 @@ module "mongodb_multicluster_operator" {
     kubernetes.operator = kubernetes.tx
     kubernetes.member   = kubernetes.az
     helm.operator       = helm.tx
+    kubectl.operator    = kubectl.tx
   }
 
-  operator_cluster_name  = "poc-tx"
-  member_cluster_name    = "poc-az"
-  operator_namespace     = "mongodb"
+  operator_cluster_name  = local.cluster_tx
+  member_cluster_name    = local.cluster_az
+  operator_namespace     = local.mongodb_ns
   operator_chart_version = "1.6.0"
 
   operator_host                   = module.aks_tx.host
@@ -330,6 +272,8 @@ module "mongodb_multicluster_operator" {
   member_client_certificate       = module.aks_az.client_certificate
   member_client_key               = module.aks_az.client_key
   member_cluster_ca_certificate   = module.aks_az.cluster_ca_certificate
+
+  enable_tls = true
 
   depends_on = [module.istio_multicluster]
 }
@@ -353,8 +297,8 @@ module "ops_manager" {
     kubectl.member      = kubectl.az
   }
 
-  operator_cluster_name = "poc-tx"
-  member_cluster_name   = "poc-az"
+  operator_cluster_name = local.cluster_tx
+  member_cluster_name   = local.cluster_az
 
   om_version    = "8.0.4"
   appdb_version = "8.0.4-ent"
@@ -364,29 +308,159 @@ module "ops_manager" {
   tx_appdb_members = 3
   az_appdb_members = 2
 
+  enable_tls         = true
+  rs_names           = ["test-rs"]
+  ca_cert_pem        = module.mongodb_multicluster_operator.ca_cert_pem
+  ca_private_key_pem = module.mongodb_multicluster_operator.ca_private_key_pem
+
   depends_on = [module.mongodb_multicluster_operator]
 }
 
+
 # -----------------------------------------------------------------------------
-# Phase G — Azure Front Door Standard for Ops Manager HA
+# Phase G — Application Gateway (per-region) + Traffic Manager for OM HA
 #
-# Creates an AFD profile with two origins: TX OM pod and AZ OM pod.
-# Also creates the external LoadBalancer services for each OM pod.
-# Uses az CLI (not azurerm resources) because LB IPs are dynamic at apply time.
+# App Gateway supports custom trusted root certificates, so it can verify
+# our self-signed CA when proxying HTTPS to OM backends. One App GW per
+# region; Traffic Manager provides the global DNS entry.
 # -----------------------------------------------------------------------------
 
-module "front_door" {
-  source = "../../modules/front-door"
+module "appgw_tx" {
+  source = "../../modules/application-gateway"
 
-  providers = {
-    kubernetes.operator = kubernetes.tx
-    kubernetes.member   = kubernetes.az
-  }
-
+  name                = "appgw-om-tx"
   resource_group_name = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
-  subscription_id     = var.subscription_id
+  location            = data.terraform_remote_state.foundation_tx.outputs.location
+  subnet_id           = data.terraform_remote_state.foundation_tx.outputs.appgw_subnet_id
+  backend_ip          = data.kubernetes_service.om_tx_ext.status[0].load_balancer[0].ingress[0].ip
+  ca_cert_pem         = module.ops_manager.ca_cert_pem
+  frontend_cert_pem   = module.ops_manager.frontend_cert_pem
+  frontend_key_pem    = module.ops_manager.frontend_key_pem
 
   depends_on = [module.ops_manager]
+}
+
+module "appgw_az" {
+  source = "../../modules/application-gateway"
+
+  name                = "appgw-om-az"
+  resource_group_name = data.terraform_remote_state.foundation_az.outputs.resource_group_name
+  location            = data.terraform_remote_state.foundation_az.outputs.location
+  subnet_id           = data.terraform_remote_state.foundation_az.outputs.appgw_subnet_id
+  backend_ip          = data.kubernetes_service.om_az_ext.status[0].load_balancer[0].ingress[0].ip
+  ca_cert_pem         = module.ops_manager.ca_cert_pem
+  frontend_cert_pem   = module.ops_manager.frontend_cert_pem
+  frontend_key_pem    = module.ops_manager.frontend_key_pem
+
+  depends_on = [module.ops_manager]
+}
+
+# Per-pod OM internal LB services (App Gateway backends).
+# Uses kubectl_manifest instead of kubernetes_service to avoid the
+# "Unexpected Identity Change" provider bug with LoadBalancer services.
+resource "kubectl_manifest" "om_tx_ext" {
+  provider  = kubectl.tx
+  yaml_body = yamlencode({
+    apiVersion = "v1"
+    kind       = "Service"
+    metadata = {
+      name      = "${local.om_name}-0-0-svc-external"
+      namespace = local.mongodb_ns
+      annotations = {
+        "service.beta.kubernetes.io/azure-load-balancer-internal" = "true"
+        "service.beta.kubernetes.io/azure-load-balancer-internal-subnet" = local.tx_aks_subnet
+      }
+    }
+    spec = {
+      type     = "LoadBalancer"
+      selector = { controller = "mongodb-enterprise-operator", "statefulset.kubernetes.io/pod-name" = "${local.om_name}-0-0" }
+      ports    = [{ port = local.om_port, targetPort = local.om_port }]
+    }
+  })
+  wait_for_rollout = false
+  timeouts { create = "5m" }
+  depends_on = [module.ops_manager]
+}
+
+resource "kubectl_manifest" "om_az_ext" {
+  provider  = kubectl.az
+  yaml_body = yamlencode({
+    apiVersion = "v1"
+    kind       = "Service"
+    metadata = {
+      name      = "${local.om_name}-1-0-svc-external"
+      namespace = local.mongodb_ns
+      annotations = {
+        "service.beta.kubernetes.io/azure-load-balancer-internal" = "true"
+        "service.beta.kubernetes.io/azure-load-balancer-internal-subnet" = local.az_aks_subnet
+      }
+    }
+    spec = {
+      type     = "LoadBalancer"
+      selector = { controller = "mongodb-enterprise-operator", "statefulset.kubernetes.io/pod-name" = "${local.om_name}-1-0" }
+      ports    = [{ port = local.om_port, targetPort = local.om_port }]
+    }
+  })
+  wait_for_rollout = false
+  timeouts { create = "5m" }
+  depends_on = [module.ops_manager]
+}
+
+# Wait for Azure internal LB IP assignment (~2-3 min after service creation)
+resource "time_sleep" "wait_for_lb" {
+  create_duration = "180s"
+  depends_on      = [kubectl_manifest.om_tx_ext, kubectl_manifest.om_az_ext]
+}
+
+data "kubernetes_service" "om_tx_ext" {
+  provider = kubernetes.tx
+  metadata {
+    name      = "${local.om_name}-0-0-svc-external"
+    namespace = local.mongodb_ns
+  }
+  depends_on = [time_sleep.wait_for_lb]
+}
+
+data "kubernetes_service" "om_az_ext" {
+  provider = kubernetes.az
+  metadata {
+    name      = "${local.om_name}-1-0-svc-external"
+    namespace = local.mongodb_ns
+  }
+  depends_on = [time_sleep.wait_for_lb]
+}
+
+# Traffic Manager — global DNS entry routing to healthy App Gateway
+resource "azurerm_traffic_manager_profile" "om" {
+  name                   = "tm-${var.prefix}-om"
+  resource_group_name    = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
+  traffic_routing_method = "Priority"
+
+  dns_config {
+    relative_name = "${var.prefix}-om"
+    ttl           = 60
+  }
+
+  monitor_config {
+    protocol                  = "HTTPS"
+    port                      = 443
+    path                      = "/"
+    expected_status_code_ranges = ["200-399"]
+  }
+}
+
+resource "azurerm_traffic_manager_azure_endpoint" "tx" {
+  name               = "tx-appgw"
+  profile_id         = azurerm_traffic_manager_profile.om.id
+  target_resource_id = module.appgw_tx.public_ip_id
+  priority           = 1
+}
+
+resource "azurerm_traffic_manager_azure_endpoint" "az" {
+  name               = "az-appgw"
+  profile_id         = azurerm_traffic_manager_profile.om.id
+  target_resource_id = module.appgw_az.public_ip_id
+  priority           = 2
 }
 
 # -----------------------------------------------------------------------------
@@ -408,16 +482,21 @@ module "test_rs" {
     kubectl.operator    = kubectl.tx
   }
 
-  operator_cluster_name = "poc-tx"
-  member_cluster_name   = "poc-az"
+  operator_cluster_name = local.cluster_tx
+  member_cluster_name   = local.cluster_az
 
   # DR topology — PRIMARY in AZ, 1 SECONDARY in AZ, 1 SECONDARY in TX, 2 RO in TX.
   tx_members = 3
   az_members = 2
 
   om_applied_anchor = module.ops_manager.om_id
+  om_url            = "https://${azurerm_traffic_manager_profile.om.fqdn}"
 
-  depends_on = [module.front_door]
+  enable_tls            = module.ops_manager.om_tls_enabled
+  tls_cert_prefix       = module.ops_manager.tls_cert_prefix
+  tls_ca_configmap_name = try(module.ops_manager.rs_ca_configmap_names["test-rs"], "")
+
+  depends_on = [module.appgw_tx, module.appgw_az, azurerm_traffic_manager_azure_endpoint.tx, azurerm_traffic_manager_azure_endpoint.az]
 }
 
 # -----------------------------------------------------------------------------

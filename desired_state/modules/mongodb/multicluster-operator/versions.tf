@@ -12,5 +12,14 @@ terraform {
       version               = "~> 2.15"
       configuration_aliases = [helm.operator]
     }
+    kubectl = {
+      source                = "alekc/kubectl"
+      version               = "~> 2.0"
+      configuration_aliases = [kubectl.operator]
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
   }
 }

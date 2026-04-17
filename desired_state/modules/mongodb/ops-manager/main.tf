@@ -17,7 +17,7 @@ locals {
       name      = var.om_name
       namespace = var.namespace
     }
-    spec = {
+    spec = merge({
       replicas         = var.tx_om_members + var.az_om_members
       version          = var.om_version
       adminCredentials = local.admin_secret_name
@@ -45,18 +45,13 @@ locals {
           clusterName = var.operator_cluster_name
           members     = var.tx_om_members
           backup      = { members = 1 }
-          # Per-pod LoadBalancer Service for OM. Required so external clients
-          # (Front Door origins, Terraform org-discovery script) can reach OM.
-          # Service name follows MCK convention: <om_name>-<cluster_idx>-<pod_idx>-svc-external
-          externalConnectivity = { type = "LoadBalancer" }
         },
         {
           clusterName = var.member_cluster_name
           members     = var.az_om_members
-          externalConnectivity = { type = "LoadBalancer" }
         },
       ]
-      configuration = {
+      configuration = merge({
         "mms.fromEmailAddr"                      = var.smtp_from_addr
         "mms.replyToEmailAddr"                   = var.smtp_from_addr
         "mms.adminEmailAddr"                     = var.smtp_admin_addr
@@ -64,8 +59,13 @@ locals {
         "mms.mail.hostname"                      = var.smtp_hostname
         "mms.mail.port"                          = var.smtp_port
         "mms.publicApi.apiKeyAccessListRequired" = "false"
-      }
-      applicationDatabase = {
+      }, var.enable_tls ? {
+        # Hybrid mode: agents download MongoDB binaries from packages.mongodb.org
+        # (trusted CA) instead of from OM (self-signed). Avoids cert trust issues
+        # in the agent launcher download step.
+        "automation.versions.source" = "hybrid"
+      } : {})
+      applicationDatabase = merge({
         topology = "MultiCluster"
         version  = var.appdb_version
         # Cross-cluster routing: AppDB members talk via
@@ -84,23 +84,31 @@ locals {
             clusterName = var.operator_cluster_name
             members     = var.tx_appdb_members
             memberConfig = [
-              { priority = "1", votes = 1 }, # SECONDARY (failover candidate)
-              { priority = "0", votes = 0 }, # RO
-              { priority = "0", votes = 0 }, # RO
+              for i in range(var.tx_appdb_members) :
+              i == 0 ? { priority = "1", votes = 1 } : { priority = "0", votes = 0 }
             ]
           },
           {
             clusterName = var.member_cluster_name
             members     = var.az_appdb_members
             memberConfig = [
-              # Both AZ members equal priority — either can serve as PRIMARY.
-              { priority = "5", votes = 1 },
-              { priority = "5", votes = 1 },
+              for i in range(var.az_appdb_members) :
+              { priority = "5", votes = 1 }
             ]
           },
         ]
+      }, var.enable_tls ? {
+        security = {
+          certsSecretPrefix = var.tls_cert_prefix
+          tls               = { ca = "${var.om_name}-appdb-ca" }
+        }
+      } : {})
+    }, var.enable_tls ? {
+      security = {
+        certsSecretPrefix = var.tls_cert_prefix
+        tls               = { ca = "${var.om_name}-ca" }
       }
-    }
+    } : {})
   }
 
   peer_authentication = {
@@ -163,5 +171,8 @@ resource "kubectl_manifest" "ops_manager" {
     kubernetes_secret.admin,
     kubectl_manifest.peer_auth_operator,
     kubectl_manifest.peer_auth_member,
+    kubernetes_secret.om_cert,
+    kubernetes_secret.appdb_cert,
+    kubernetes_config_map.appdb_ca,
   ]
 }

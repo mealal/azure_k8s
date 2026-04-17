@@ -34,6 +34,10 @@ terraform {
       source  = "hashicorp/external"
       version = "~> 2.3"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.11"
+    }
   }
 
   backend "azurerm" {

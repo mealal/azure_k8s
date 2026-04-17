@@ -38,3 +38,11 @@ output "log_analytics_workspace_id" {
   value       = azurerm_log_analytics_workspace.platform.id
   description = "Log Analytics workspace ID (logAnalyticsWorkspaceId in the doc)."
 }
+
+output "appgw_subnet_id" {
+  value = azurerm_subnet.appgw.id
+}
+
+output "aks_subnet_name" {
+  value = azurerm_subnet.aks_nodes.name
+}

@@ -49,9 +49,9 @@ variable "foundation_tx_state_key" {
 # -----------------------------------------------------------------------------
 
 variable "helm_extra_path_dir" {
-  description = "Directory containing the helm binary, prepended to PATH inside local-exec provisioners."
+  description = "Directory containing the helm binary, prepended to PATH inside local-exec provisioners. Set via terraform.tfvars or HELM_DIR env var. Leave empty if helm is already on PATH."
   type        = string
-  default     = "/c/Users/Alexey/AppData/Local/Microsoft/WinGet/Packages/Helm.Helm_Microsoft.Winget.Source_8wekyb3d8bbwe/windows-amd64"
+  default     = ""
 }
 
 # -----------------------------------------------------------------------------

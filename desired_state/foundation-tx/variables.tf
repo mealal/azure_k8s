@@ -45,6 +45,12 @@ variable "pe_subnet_cidr" {
   default     = "10.50.4.0/24"
 }
 
+variable "appgw_subnet_cidr" {
+  description = "Subnet CIDR for Application Gateway (requires dedicated /24+)."
+  type        = string
+  default     = "10.50.5.0/24"
+}
+
 variable "tags" {
   description = "Common tags."
   type        = map(string)

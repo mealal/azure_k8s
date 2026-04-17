@@ -1,6 +1,6 @@
 # Azure Multi-Region AKS Platform
 
-Multi-region AKS deployment with MongoDB Ops Manager, Istio service mesh, and Azure Front Door.
+Multi-region AKS deployment with MongoDB Ops Manager, Istio service mesh, and Application Gateway + Traffic Manager.
 
 ## Deployment
 
