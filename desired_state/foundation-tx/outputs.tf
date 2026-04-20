@@ -53,3 +53,7 @@ output "appgw_subnet_id" {
 output "aks_subnet_name" {
   value = azurerm_subnet.aks_nodes.name
 }
+
+output "netapp_subnet_id" {
+  value = azurerm_subnet.netapp.id
+}

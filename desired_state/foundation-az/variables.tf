@@ -56,6 +56,12 @@ variable "appgw_subnet_cidr" {
   default     = "10.40.5.0/24"
 }
 
+variable "netapp_subnet_cidr" {
+  description = "Subnet CIDR delegated to Microsoft.NetApp/volumes for Azure NetApp Files."
+  type        = string
+  default     = "10.40.6.0/24"
+}
+
 variable "tags" {
   description = "Common tags."
   type        = map(string)

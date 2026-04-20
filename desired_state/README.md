@@ -52,11 +52,15 @@ HTTPS-only: no HTTP listeners, no direct OM IP access. All external access via T
 ## Deployment Order
 
 ```
+Step 0: Generate Istio shared root CA (one-time, out-of-band)
 Step 1: Bootstrap (one-time)
 Step 2: Foundation AZ + Foundation TX (parallel)
 Step 3: VNet Peering
 Step 4: Multi-Region Dev Environment
 ```
+
+> **Step 0 is a hard prerequisite for Step 4.** Istio multi-primary mTLS fails
+> silently without a shared root CA. Generate it before the environment apply.
 
 ---
 
@@ -175,6 +179,15 @@ Takes ~30 seconds.
 
 Deploys everything: AKS clusters, cross-cluster pod routes, Istio multi-primary, MongoDB operator, Ops Manager with AppDB, Application Gateways, Traffic Manager, and the test ReplicaSet with SCRAM auth.
 
+**Before applying, set the required OM admin credentials** in `environments/multi-region-dev/terraform.tfvars`:
+
+```hcl
+om_admin_username = "your-admin@example.com"
+om_admin_password = "YourStrongPw123!"   # min 12 chars, upper/lower/digit/special — validated by Terraform
+```
+
+These have no defaults. `terraform apply` fails at variable resolution if they are missing or fail validation.
+
 ```bash
 cd environments/multi-region-dev/
 
@@ -282,7 +295,7 @@ terraform output traffic_manager_fqdn
 # Open: https://poc-om.trafficmanager.net
 ```
 
-Credentials: `admin@mongodb.local` / `Admin1234!`
+Credentials: the values you set for `om_admin_username` / `om_admin_password` in `environments/multi-region-dev/terraform.tfvars` before apply.
 
 > Direct OM pod IPs are not exposed. All external access goes through Application Gateway (HTTPS :443) → internal LB → OM pod (:8443).
 
@@ -307,6 +320,13 @@ wait
 
 Bootstrap state storage (`rg-poc-tfstate`) is intentionally kept.
 
+> **NetApp volumes are protected by `lifecycle { prevent_destroy = true }`.**
+> The first `destroy` pass on the multi-region-dev stack will fail with
+> `Instance cannot be destroyed` on `azurerm_netapp_volume.backup_tx[0]` /
+> `backup_az[0]`. This is intentional — snapshots live on these volumes.
+> To proceed, remove the `lifecycle` blocks from `environments/multi-region-dev/main.tf`,
+> re-run `terraform destroy`, then restore the blocks in git.
+
 ---
 
 ## CIDR Plan
@@ -316,11 +336,13 @@ Bootstrap state storage (`rg-poc-tfstate`) is intentionally kept.
 | AZ VNet | `10.40.0.0/16` | westus3 |
 | AZ AKS Subnet | `10.40.0.0/22` | westus3 |
 | AZ App GW Subnet | `10.40.5.0/24` | westus3 |
+| AZ NetApp Subnet | `10.40.6.0/24` | westus3 |
 | AZ Pod CIDR | `10.244.0.0/16` | westus3 |
 | AZ Service CIDR | `10.0.0.0/16` | westus3 |
 | TX VNet | `10.50.0.0/16` | southcentralus |
 | TX AKS Subnet | `10.50.0.0/22` | southcentralus |
 | TX App GW Subnet | `10.50.5.0/24` | southcentralus |
+| TX NetApp Subnet | `10.50.6.0/24` | southcentralus |
 | TX Pod CIDR | `10.245.0.0/16` | southcentralus |
 | TX Service CIDR | `10.1.0.0/16` | southcentralus |
 
@@ -501,6 +523,97 @@ Set `enable_tls = false` in `environments/multi-region-dev/main.tf` and re-apply
 
 ---
 
+## Backup
+
+Point-in-time (PIT) backup is enabled by default (`enable_backup = true`). Terraform configures everything automatically via the MongoDBOpsManager CRD — no manual OM UI steps needed.
+
+> **Region-pair limitation.** Azure NetApp Files cross-region replication is
+> not supported between `southcentralus` and `westus3` — they are not a paired
+> region set. This stack ships with an rsync daemon + CronJob over the Istio
+> mesh as the workaround. If you change the region pair to a supported one
+> (e.g. `southcentralus` ↔ `northcentralus`), replace rsync with native NetApp
+> replication (see "Cross-region design" below).
+
+### Architecture
+
+```
+TX (southcentralus)                       AZ (westus3)
+┌──────────────────────┐                  ┌──────────────────────┐
+│ Azure NetApp Files   │   rsync (10min)  │ Azure NetApp Files   │
+│ NFS Volume (primary) │ ──────────────>  │ NFS Volume (replica) │
+│ /mongodb-backup      │   via Istio mesh │ /mongodb-backup      │
+│                      │                  │                      │
+│ OM Pod (NFS mount)   │                  │ OM Pod (NFS mount)   │
+│ Backup Daemon        │                  │                      │
+│ rsync Daemon (873)   │                  │ rsync CronJob        │
+└──────────────────────┘                  └──────────────────────┘
+         ↑
+    Oplog Store → AppDB (5-member multi-cluster RS)
+```
+
+### Components
+
+- **Oplog store**: Configured via the OM Admin API to point at the existing AppDB. The `MongoDBOpsManager` CRD's `spec.backup.opLogStores[].mongodbResourceRef` only resolves a single-cluster `MongoDB` CRD, not `MongoDBMultiCluster`, so we can't reference AppDB declaratively — see [MCK CR status caveat](#mck-cr-status-caveat) below.
+- **Snapshot store**: Azure NetApp Files NFS volume in TX, mounted on OM pod + backup daemon
+- **AZ replica**: Separate NetApp NFS volume in AZ, kept in sync via rsync every 10 min
+- **rsync daemon**: Deployment in TX exposing NFS data on port 873 (reachable from AZ via Istio)
+- **rsync CronJob**: Runs in AZ every 10 min, pulls from TX rsync daemon, writes to AZ NFS
+- **Snapshot schedule**: Defaults to daily snapshots, 7-day retention, 24-hour PIT window. Tunable via `backup_snapshot_interval_hours`, `backup_snapshot_retention_days`, `backup_pit_window_hours` in `terraform.tfvars`. Set via the OM Admin API, not the CRD.
+- **Filesystem store + oplog store + test-rs backup enable + snapshot schedule**: all applied in a single `data.external` Terraform call (`environments/multi-region-dev/main.tf:enable_test_rs_backup`) that shells out to `modules/mongodb/ops-manager/scripts/configure_fs_store.sh`. Runs on every `terraform apply` (data sources with no state are re-read each time), so toggling variables re-pushes the config.
+- **Backup daemon**: 1 pod in TX (operator cluster)
+
+### Backup enablement sequencing
+
+MCK registers a `MongoDBMultiCluster` CR's project with OM asynchronously — typically 30-90s after the CR is submitted, and the project's `backupConfig` entry appears only once the MCK agents have contacted OM. If the backup-enable script runs before both exist, it silently skips (leaves the project `INACTIVE` in OM).
+
+To prevent that race, `kubectl_manifest.rs` in [modules/mongodb/multicluster-rs/main.tf](modules/mongodb/multicluster-rs/main.tf) uses a `wait_for { field { key = "status.phase" value = "Running" } }` block. By the time MCK marks the CR `Running`, the project and backupConfig are guaranteed to exist. The env-level `data.external.enable_test_rs_backup` has `depends_on = [module.test_rs]`, so it only runs after that gate passes. The script itself now fails loud (exit 1) if it somehow reaches OM before the project is registered — so a regression in the dependency chain fails the apply instead of silently leaving backup disabled.
+
+### MCK CR status caveat
+
+After a successful deploy, `kubectl -n mongodb get opsmanager ops-manager` will show:
+
+```
+STATE (BACKUP)   ...
+Pending          "Oplog Store configuration is required for backup"
+```
+
+**This is cosmetic, not functional.** The MCK reconciler looks at `spec.backup.opLogStores[]` in the `MongoDBOpsManager` CR and complains when it's absent — but we deliberately don't set it, because `mongodbResourceRef` in that field can only point at a `MongoDB` CRD, and our AppDB is a `MongoDBMultiCluster`. The oplog store is instead created via the OM Admin API (see Components above) and is fully functional.
+
+To confirm backup actually works, query OM directly:
+
+```bash
+export KUBECONFIG=/tmp/tx.kubeconfig
+PUB=$(kubectl -n mongodb get secret mongodb-ops-manager-admin-key -o jsonpath='{.data.publicKey}' | base64 -d)
+PRIV=$(kubectl -n mongodb get secret mongodb-ops-manager-admin-key -o jsonpath='{.data.privateKey}' | base64 -d)
+OM=https://poc-om.trafficmanager.net
+
+# Should return statusName: STARTED
+PROJ=$(curl -sk --digest -u "$PUB:$PRIV" "$OM/api/public/v1.0/groups" \
+  | python -c "import sys,json;[print(g['id']) for g in json.load(sys.stdin)['results'] if g['name']=='test-rs']")
+curl -sk --digest -u "$PUB:$PRIV" "$OM/api/public/v1.0/groups/$PROJ/backupConfigs" \
+  | python -c "import sys,json;print('statusName:', json.load(sys.stdin)['results'][0]['statusName'])"
+```
+
+If that reports `statusName: STARTED`, backup is enabled regardless of what the `MongoDBOpsManager` CR status says.
+
+### Cross-region design
+
+Azure NetApp Files cross-region replication is not supported between southcentralus and westus3 (not a paired region). Instead, each region has its own NetApp NFS volume with rsync-based replication:
+
+- **TX volume**: Primary, backup daemon writes snapshots here
+- **AZ volume**: Replica, rsync pulls data from TX every 10 min via Istio service mesh
+- Both OM pods mount their local NetApp volume at `/mongodb-backup` (per-cluster CRD `statefulSet` override)
+
+For production with supported region pairs (e.g. southcentralus ↔ northcentralus):
+- Replace rsync with native NetApp cross-region replication (10-min async, managed by Azure)
+- Remove rsync daemon + CronJob
+
+### Disabling backup
+
+Set `enable_backup = false` in `environments/multi-region-dev/main.tf` and re-apply. NetApp Files resources, rsync infrastructure, and OM backup section are all removed.
+
+---
+
 ## Customization
 
 ### Variables to change per environment
@@ -510,7 +623,13 @@ Set `enable_tls = false` in `environments/multi-region-dev/main.tf` and re-apply
 | `subscription_id` | All `terraform.tfvars` | Target Azure subscription |
 | `prefix` | All `terraform.tfvars` | Resource naming prefix |
 | `location` / `region_short` | Foundation tfvars | Azure regions |
+| `om_admin_username` | `environments/multi-region-dev/terraform.tfvars` | **Required** — OM admin email. No default. |
+| `om_admin_password` | `environments/multi-region-dev/terraform.tfvars` | **Required** — OM admin password (min 12 chars, upper/lower/digit/special, validated). No default. |
 | `node_size` | `environments/multi-region-dev/terraform.tfvars` | AKS VM SKU |
+| `backup_netapp_volume_gb` | `environments/multi-region-dev/terraform.tfvars` | NFS backup volume size (GiB, default 100) |
+| `backup_snapshot_interval_hours` | `environments/multi-region-dev/terraform.tfvars` | Hours between snapshots (default 24) |
+| `backup_snapshot_retention_days` | `environments/multi-region-dev/terraform.tfvars` | Snapshot retention (default 7) |
+| `backup_pit_window_hours` | `environments/multi-region-dev/terraform.tfvars` | Point-in-time restore window (default 24) |
 | `om_memory` | `modules/mongodb/ops-manager/variables.tf` | OM pod memory (default 3Gi) |
 | `om_version` | `modules/mongodb/ops-manager/variables.tf` | Ops Manager version |
 | `appdb_version` | `modules/mongodb/ops-manager/variables.tf` | AppDB MongoDB version |

@@ -55,16 +55,30 @@ variable "appdb_version" {
 # -----------------------------------------------------------------------------
 
 variable "om_admin_username" {
-  description = "OM admin email address."
+  description = "OM admin email address. Required — set in terraform.tfvars."
   type        = string
-  default     = "admin@mongodb.local"
+
+  validation {
+    condition     = length(var.om_admin_username) > 0 && can(regex("@", var.om_admin_username))
+    error_message = "om_admin_username must be a non-empty email address."
+  }
 }
 
 variable "om_admin_password" {
-  description = "OM admin password."
+  description = "OM admin password. Required — set in terraform.tfvars. Min 12 chars, must include upper/lower/digit/special."
   type        = string
   sensitive   = true
-  default     = "Admin1234!"
+
+  validation {
+    condition = (
+      length(var.om_admin_password) >= 12 &&
+      can(regex("[A-Z]", var.om_admin_password)) &&
+      can(regex("[a-z]", var.om_admin_password)) &&
+      can(regex("[0-9]", var.om_admin_password)) &&
+      can(regex("[^A-Za-z0-9]", var.om_admin_password))
+    )
+    error_message = "om_admin_password must be >=12 chars and contain uppercase, lowercase, digit, and special character."
+  }
 }
 
 variable "om_admin_first_name" {
@@ -139,6 +153,64 @@ variable "az_appdb_members" {
   description = "Number of AppDB replica set members in AZ."
   type        = number
   default     = 2
+}
+
+# -----------------------------------------------------------------------------
+# Backup — PIT backup with NFS filesystem store + oplog in AppDB
+# -----------------------------------------------------------------------------
+
+variable "enable_backup" {
+  description = "Enable Ops Manager backup with oplog store (AppDB) + NFS filesystem store."
+  type        = bool
+  default     = false
+}
+
+variable "backup_head_db_storage" {
+  description = "Storage size for backup daemon head database (metadata for queryable restores)."
+  type        = string
+  default     = "50Gi"
+}
+
+variable "backup_snapshot_interval_hours" {
+  description = "Hours between snapshot creation (default 24 = daily)."
+  type        = number
+  default     = 24
+}
+
+variable "backup_snapshot_retention_days" {
+  description = "Days to retain snapshots (both interval and daily)."
+  type        = number
+  default     = 7
+}
+
+variable "backup_pit_window_hours" {
+  description = "Point-in-time restore window in hours."
+  type        = number
+  default     = 24
+}
+
+variable "backup_nfs_server_tx" {
+  description = "NFS server IP for TX NetApp volume."
+  type        = string
+  default     = ""
+}
+
+variable "backup_nfs_path_tx" {
+  description = "NFS export path for TX (/<volume-path>)."
+  type        = string
+  default     = ""
+}
+
+variable "backup_nfs_server_az" {
+  description = "NFS server IP for AZ NetApp volume (rsync'd replica)."
+  type        = string
+  default     = ""
+}
+
+variable "backup_nfs_path_az" {
+  description = "NFS export path for AZ (/<volume-path>)."
+  type        = string
+  default     = ""
 }
 
 # -----------------------------------------------------------------------------

@@ -55,6 +55,55 @@ variable "helm_extra_path_dir" {
 }
 
 # -----------------------------------------------------------------------------
+# Ops Manager admin credentials — REQUIRED, set in terraform.tfvars
+# -----------------------------------------------------------------------------
+
+variable "om_admin_username" {
+  description = "OM admin email address."
+  type        = string
+}
+
+variable "om_admin_password" {
+  description = "OM admin password (min 12 chars, must include upper/lower/digit/special)."
+  type        = string
+  sensitive   = true
+}
+
+# -----------------------------------------------------------------------------
+# Backup — NFS filesystem store + oplog in AppDB
+# -----------------------------------------------------------------------------
+
+variable "enable_backup" {
+  description = "Enable Ops Manager backup infrastructure (NFS storage, oplog store, filesystem store)."
+  type        = bool
+  default     = true
+}
+
+variable "backup_netapp_volume_gb" {
+  description = "Size of the Azure NetApp Files volume for MongoDB backups (GiB)."
+  type        = number
+  default     = 100
+}
+
+variable "backup_snapshot_interval_hours" {
+  description = "Hours between snapshot creation (default 24 = daily)."
+  type        = number
+  default     = 24
+}
+
+variable "backup_snapshot_retention_days" {
+  description = "Days to retain snapshots."
+  type        = number
+  default     = 7
+}
+
+variable "backup_pit_window_hours" {
+  description = "Point-in-time restore window in hours."
+  type        = number
+  default     = 24
+}
+
+# -----------------------------------------------------------------------------
 # Per-cluster overrides (defaults match what initial_state used)
 # -----------------------------------------------------------------------------
 

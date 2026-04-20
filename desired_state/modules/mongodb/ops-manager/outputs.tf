@@ -46,3 +46,9 @@ output "frontend_key_pem" {
   sensitive   = true
 }
 
+output "oplog_uri" {
+  description = "AppDB connection URI for oplog store (used by backup configuration script)."
+  value       = var.enable_backup ? local.oplog_uri : ""
+  sensitive   = true
+}
+

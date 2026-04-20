@@ -23,15 +23,20 @@ fi
 MAX_ATTEMPTS=18
 SLEEP_SECS=10
 
+# Per-invocation tempdir (mode 700) so the response body isn't world-readable
+# and always cleaned up on exit even if we die mid-loop.
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+RESP="$TMPDIR/om_org_resp.json"
+
 for i in $(seq 1 "$MAX_ATTEMPTS"); do
-  HTTP_CODE=$(curl -s -o /tmp/om_org_resp.json -w "%{http_code}" \
+  HTTP_CODE=$(curl -s -o "$RESP" -w "%{http_code}" \
     --max-time 30 $CURL_EXTRA --digest -u "$PUB:$PRIV" \
     "$OM_URL/api/public/v1.0/orgs" 2>/dev/null || echo "000")
 
   if [ "$HTTP_CODE" = "200" ]; then
-    ORG=$(grep -oE '"id":"[a-f0-9]+"' /tmp/om_org_resp.json | head -1 | cut -d'"' -f4 || true)
+    ORG=$(grep -oE '"id":"[a-f0-9]+"' "$RESP" | head -1 | cut -d'"' -f4 || true)
     if [ -n "$ORG" ]; then
-      rm -f /tmp/om_org_resp.json
       printf '{"org_id":"%s"}\n' "$ORG"
       exit 0
     fi
@@ -41,6 +46,5 @@ for i in $(seq 1 "$MAX_ATTEMPTS"); do
   sleep "$SLEEP_SECS"
 done
 
-rm -f /tmp/om_org_resp.json
 echo "ERROR: could not discover OM org ID from $OM_URL after $MAX_ATTEMPTS attempts ($(($MAX_ATTEMPTS * $SLEEP_SECS))s)" >&2
 exit 1

@@ -41,15 +41,61 @@ locals {
         }
       }
       clusterSpecList = [
-        {
+        merge({
           clusterName = var.operator_cluster_name
           members     = var.tx_om_members
           backup      = { members = 1 }
-        },
-        {
+        }, var.enable_backup ? {
+          statefulSet = {
+            spec = {
+              template = {
+                spec = {
+                  volumes = [{
+                    name = "backup-nfs"
+                    nfs = {
+                      server = var.backup_nfs_server_tx
+                      path   = var.backup_nfs_path_tx
+                    }
+                  }]
+                  containers = [{
+                    name = "mongodb-ops-manager"
+                    volumeMounts = [{
+                      name      = "backup-nfs"
+                      mountPath = "/mongodb-backup"
+                    }]
+                  }]
+                }
+              }
+            }
+          }
+        } : {}),
+        merge({
           clusterName = var.member_cluster_name
           members     = var.az_om_members
-        },
+        }, var.enable_backup ? {
+          statefulSet = {
+            spec = {
+              template = {
+                spec = {
+                  volumes = [{
+                    name = "backup-nfs"
+                    nfs = {
+                      server = var.backup_nfs_server_az
+                      path   = var.backup_nfs_path_az
+                    }
+                  }]
+                  containers = [{
+                    name = "mongodb-ops-manager"
+                    volumeMounts = [{
+                      name      = "backup-nfs"
+                      mountPath = "/mongodb-backup"
+                    }]
+                  }]
+                }
+              }
+            }
+          }
+        } : {}),
       ]
       configuration = merge({
         "mms.fromEmailAddr"                      = var.smtp_from_addr
@@ -107,6 +153,46 @@ locals {
       security = {
         certsSecretPrefix = var.tls_cert_prefix
         tls               = { ca = "${var.om_name}-ca" }
+      }
+    } : {}, var.enable_backup ? {
+      backup = {
+        enabled = true
+        headDB = {
+          storage = var.backup_head_db_storage
+        }
+        fileSystemStores = [
+          {
+            name = "fs-nfs-backup"
+          }
+        ]
+        snapshotSchedule = {
+          snapshotIntervalHours      = var.backup_snapshot_interval_hours
+          snapshotRetentionDays      = var.backup_snapshot_retention_days
+          dailySnapshotRetentionDays = var.backup_snapshot_retention_days
+          pointInTimeWindowHours     = var.backup_pit_window_hours
+        }
+        statefulSet = {
+          spec = {
+            template = {
+              spec = {
+                volumes = [{
+                  name = "backup-nfs"
+                  nfs = {
+                    server = var.backup_nfs_server_tx
+                    path   = var.backup_nfs_path_tx
+                  }
+                }]
+                containers = [{
+                  name = "mongodb-backup-daemon"
+                  volumeMounts = [{
+                    name      = "backup-nfs"
+                    mountPath = "/mongodb-backup"
+                  }]
+                }]
+              }
+            }
+          }
+        }
       }
     } : {})
   }

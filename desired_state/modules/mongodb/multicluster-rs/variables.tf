@@ -21,6 +21,12 @@ variable "rs_name" {
   default     = "test-rs"
 }
 
+variable "create_test_user" {
+  description = "Create a SCRAM test user for this RS."
+  type        = bool
+  default     = true
+}
+
 variable "namespace" {
   description = "Kubernetes namespace."
   type        = string

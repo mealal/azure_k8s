@@ -7,16 +7,16 @@
 #   - module.provisioner_az  → kubeconfig + ms_agent_config in Arizona
 #   - module.provisioner_tx  → kubeconfig + ms_agent_config in Texas
 #
-# Phase progression (by toggle, see the comments inside each module call):
-#   - Phase C (here): just the two AKS clusters + minimal provisioner
-#   - Phase D: enable Istio multi-primary (modify provisioner)
-#   - Phase E: add MongoDB operator in Texas (control plane)
-#   - Phase F: add multi-cluster OpsManager
-#   - Phase G: Application Gateway + Traffic Manager (HTTPS-only)
-#   - Phase H: add multi-cluster MongoDB test cluster
-#
-# Each phase modifies THIS env file rather than spawning new dirs, so the env
-# stays a single coherent stack throughout. State key: multi-region-dev.tfstate.
+# Phases currently deployed end-to-end by a single `terraform apply` on this
+# env stack (state key: multi-region-dev.tfstate):
+#   - Phase B: Foundations + VNet peering (read from foundation-{az,tx} states)
+#   - Phase C: Two AKS clusters (one per region) with kubenet + UDR pod routing
+#   - Phase D: Kubeconfig + ms_agent_config provisioners
+#   - Phase E: Istio multi-primary service mesh (shared root CA, east-west GW)
+#   - Phase F: MongoDB Kubernetes Controller (MCK) in TX operator cluster
+#   - Phase G: MongoDBOpsManager + AppDB (multi-cluster topology)
+#   - Phase H: Application Gateway + Traffic Manager (HTTPS-only, TLS+SCRAM)
+#   - Phase I: MongoDBMultiCluster test-rs + Ops Manager backup (NFS + rsync)
 #
 # Naming:
 #   - Cluster names use ${prefix}-${region_short} (e.g. aks-poc-az, aks-poc-tx)
@@ -303,6 +303,9 @@ module "ops_manager" {
   om_version    = "8.0.4"
   appdb_version = "8.0.4-ent"
 
+  om_admin_username = var.om_admin_username
+  om_admin_password = var.om_admin_password
+
   tx_om_members    = 1
   az_om_members    = 1
   tx_appdb_members = 3
@@ -312,6 +315,15 @@ module "ops_manager" {
   rs_names           = ["test-rs"]
   ca_cert_pem        = module.mongodb_multicluster_operator.ca_cert_pem
   ca_private_key_pem = module.mongodb_multicluster_operator.ca_private_key_pem
+
+  enable_backup                  = var.enable_backup
+  backup_nfs_server_tx           = var.enable_backup ? azurerm_netapp_volume.backup_tx[0].mount_ip_addresses[0] : ""
+  backup_nfs_path_tx             = var.enable_backup ? "/${azurerm_netapp_volume.backup_tx[0].volume_path}" : ""
+  backup_nfs_server_az           = var.enable_backup ? azurerm_netapp_volume.backup_az[0].mount_ip_addresses[0] : ""
+  backup_nfs_path_az             = var.enable_backup ? "/${azurerm_netapp_volume.backup_az[0].volume_path}" : ""
+  backup_snapshot_interval_hours = var.backup_snapshot_interval_hours
+  backup_snapshot_retention_days = var.backup_snapshot_retention_days
+  backup_pit_window_hours        = var.backup_pit_window_hours
 
   depends_on = [module.mongodb_multicluster_operator]
 }
@@ -358,6 +370,12 @@ module "appgw_az" {
 # Per-pod OM internal LB services (App Gateway backends).
 # Uses kubectl_manifest instead of kubernetes_service to avoid the
 # "Unexpected Identity Change" provider bug with LoadBalancer services.
+#
+# wait_for_rollout = false: kubectl_manifest's default rollout wait is tuned
+# for workload resources (Deployments/StatefulSets) and returns immediately for
+# Services, but the Azure cloud-controller still needs ~2-3 min to allocate
+# the internal LB IP. The time_sleep.wait_for_lb below bridges that gap before
+# the data.kubernetes_service reads run.
 resource "kubectl_manifest" "om_tx_ext" {
   provider  = kubectl.tx
   yaml_body = yamlencode({
@@ -500,6 +518,168 @@ module "test_rs" {
 }
 
 # -----------------------------------------------------------------------------
+# Phase I.1 — Enable backup for test-rs + set snapshot schedule
+#
+# Re-runs the backup config script after test_rs is deployed. The ops_manager
+# module configures FS store + oplog store, but the target project doesn't
+# exist until test_rs deploys. This step enables backup on test-rs cluster
+# and sets the snapshot schedule.
+# -----------------------------------------------------------------------------
+
+data "external" "enable_test_rs_backup" {
+  count   = var.enable_backup ? 1 : 0
+  program = ["bash", "${path.module}/../../modules/mongodb/ops-manager/scripts/configure_fs_store.sh"]
+
+  query = {
+    om_url                   = "https://${azurerm_traffic_manager_profile.om.fqdn}"
+    pub_key                  = data.kubernetes_secret.om_admin_key_env[0].data["publicKey"]
+    priv_key                 = data.kubernetes_secret.om_admin_key_env[0].data["privateKey"]
+    store_id                 = "fs-nfs-backup"
+    store_path               = "/mongodb-backup"
+    oplog_uri                = module.ops_manager.oplog_uri
+    target_project           = "test-rs"
+    snapshot_interval_hours  = tostring(var.backup_snapshot_interval_hours)
+    snapshot_retention_days  = tostring(var.backup_snapshot_retention_days)
+    pit_window_hours         = tostring(var.backup_pit_window_hours)
+  }
+
+  depends_on = [module.test_rs]
+}
+
+data "kubernetes_secret" "om_admin_key_env" {
+  count    = var.enable_backup ? 1 : 0
+  provider = kubernetes.tx
+
+  metadata {
+    name      = "mongodb-${local.om_name}-admin-key"
+    namespace = local.mongodb_ns
+  }
+
+  depends_on = [module.ops_manager]
+}
+
+# -----------------------------------------------------------------------------
+# Phase I — Backup NFS Infrastructure (Azure NetApp Files)
+#
+# Single NetApp NFS volume in TX for backup daemon snapshot storage.
+# Backup daemon in TX mounts this volume at /mongodb-backup.
+#
+# Limitation: Azure NetApp Files cross-region replication is not supported
+# between southcentralus and westus3 (not a paired region). Backup data
+# lives in TX only. If TX goes down, backup data is unavailable until
+# TX recovers. For cross-region backup redundancy, use regions that are
+# a supported ANF replication pair (e.g. southcentralus ↔ northcentralus).
+# -----------------------------------------------------------------------------
+
+# --- TX primary volume (R/W) ---
+
+resource "azurerm_netapp_account" "backup_tx" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "anf-${var.prefix}-tx"
+  location            = data.terraform_remote_state.foundation_tx.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
+  tags                = local.common_tags
+}
+
+resource "azurerm_netapp_pool" "backup_tx" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "pool-backup-tx"
+  location            = data.terraform_remote_state.foundation_tx.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
+  account_name        = azurerm_netapp_account.backup_tx[0].name
+  service_level       = "Standard"
+  size_in_tb          = 4
+  tags                = local.common_tags
+}
+
+resource "azurerm_netapp_volume" "backup_tx" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "vol-backup-tx"
+  location            = data.terraform_remote_state.foundation_tx.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
+  account_name        = azurerm_netapp_account.backup_tx[0].name
+  pool_name           = azurerm_netapp_pool.backup_tx[0].name
+  volume_path         = "mongodb-backup"
+  service_level       = "Standard"
+  subnet_id           = data.terraform_remote_state.foundation_tx.outputs.netapp_subnet_id
+  storage_quota_in_gb = var.backup_netapp_volume_gb
+  protocols           = ["NFSv4.1"]
+  tags                = local.common_tags
+
+  export_policy_rule {
+    rule_index          = 1
+    allowed_clients     = ["10.50.0.0/16"]
+    protocols_enabled   = ["NFSv4.1"]
+    unix_read_write     = true
+    root_access_enabled = true
+  }
+
+  # Speed bump: toggling enable_backup=false or renaming this resource would
+  # destroy the NFS volume and the snapshots it holds. Operators must remove
+  # this block explicitly before destruction is allowed.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# --- AZ NetApp volume (rsync'd replica from TX) ---
+
+resource "azurerm_netapp_account" "backup_az" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "anf-${var.prefix}-az"
+  location            = data.terraform_remote_state.foundation_az.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_az.outputs.resource_group_name
+  tags                = local.common_tags
+}
+
+resource "azurerm_netapp_pool" "backup_az" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "pool-backup-az"
+  location            = data.terraform_remote_state.foundation_az.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_az.outputs.resource_group_name
+  account_name        = azurerm_netapp_account.backup_az[0].name
+  service_level       = "Standard"
+  size_in_tb          = 4
+  tags                = local.common_tags
+}
+
+resource "azurerm_netapp_volume" "backup_az" {
+  count = var.enable_backup ? 1 : 0
+
+  name                = "vol-backup-az"
+  location            = data.terraform_remote_state.foundation_az.outputs.location
+  resource_group_name = data.terraform_remote_state.foundation_az.outputs.resource_group_name
+  account_name        = azurerm_netapp_account.backup_az[0].name
+  pool_name           = azurerm_netapp_pool.backup_az[0].name
+  volume_path         = "mongodb-backup-az"
+  service_level       = "Standard"
+  subnet_id           = data.terraform_remote_state.foundation_az.outputs.netapp_subnet_id
+  storage_quota_in_gb = var.backup_netapp_volume_gb
+  protocols           = ["NFSv4.1"]
+  tags                = local.common_tags
+
+  export_policy_rule {
+    rule_index          = 1
+    allowed_clients     = ["10.40.0.0/16"]
+    protocols_enabled   = ["NFSv4.1"]
+    unix_read_write     = true
+    root_access_enabled = true
+  }
+
+  # Speed bump: toggling enable_backup=false or renaming this resource would
+  # destroy the replica volume. Operators must remove this block explicitly
+  # before destruction is allowed.
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# -----------------------------------------------------------------------------
 # Phase D — Istio multi-primary
 #
 # Installs istiod + east-west gateway on each cluster and writes cross-cluster
@@ -527,14 +707,14 @@ module "istio_multicluster" {
   mesh_id      = "mesh1"
   trust_domain = "cluster.local"
 
-  az_cluster_name = "poc-az"
+  az_cluster_name = local.cluster_az
   az_rg_name      = data.terraform_remote_state.foundation_az.outputs.resource_group_name
   az_aks_name     = module.aks_az.aks_name
   az_aks_id       = module.aks_az.aks_id
   az_aks_host     = module.aks_az.fqdn
   az_network      = "network-az"
 
-  tx_cluster_name = "poc-tx"
+  tx_cluster_name = local.cluster_tx
   tx_rg_name      = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
   tx_aks_name     = module.aks_tx.aks_name
   tx_aks_id       = module.aks_tx.aks_id

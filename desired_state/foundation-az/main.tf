@@ -65,6 +65,21 @@ resource "azurerm_subnet" "appgw" {
   address_prefixes     = [var.appgw_subnet_cidr]
 }
 
+resource "azurerm_subnet" "netapp" {
+  name                 = "snet-${local.base}-netapp"
+  resource_group_name  = azurerm_resource_group.platform.name
+  virtual_network_name = azurerm_virtual_network.platform.name
+  address_prefixes     = [var.netapp_subnet_cidr]
+
+  delegation {
+    name = "netapp"
+    service_delegation {
+      name    = "Microsoft.Netapp/volumes"
+      actions = ["Microsoft.Network/networkinterfaces/*", "Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
+}
+
 # -----------------------------------------------------------------------------
 # Log Analytics (consumed by AKS oms_agent in Phase 1)
 # -----------------------------------------------------------------------------

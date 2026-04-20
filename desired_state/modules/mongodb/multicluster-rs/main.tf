@@ -149,6 +149,22 @@ resource "kubectl_manifest" "rs" {
   yaml_body        = yamlencode(local.mongodb_multicluster_cr)
   wait_for_rollout = false
 
+  # Block until MCK has fully reconciled the RS: pods Running, agents healthy,
+  # and crucially — the project + backupConfig registered in OM. The env-level
+  # data.external.enable_test_rs_backup depends on this module, so waiting here
+  # means the backup-enable script runs against an OM that already knows the
+  # cluster, instead of racing the reconciler.
+  wait_for {
+    field {
+      key   = "status.phase"
+      value = "Running"
+    }
+  }
+
+  timeouts {
+    create = "30m"
+  }
+
   depends_on = [
     kubernetes_secret.rs_credentials,
     kubernetes_config_map.rs_om_config,
@@ -160,11 +176,13 @@ resource "kubectl_manifest" "rs" {
 # -----------------------------------------------------------------------------
 
 resource "random_password" "test_user" {
+  count   = var.create_test_user ? 1 : 0
   length  = 24
   special = false
 }
 
 resource "kubernetes_secret" "test_user_password" {
+  count    = var.create_test_user ? 1 : 0
   provider = kubernetes.operator
 
   metadata {
@@ -173,11 +191,12 @@ resource "kubernetes_secret" "test_user_password" {
   }
 
   data = {
-    password = random_password.test_user.result
+    password = random_password.test_user[0].result
   }
 }
 
 resource "kubectl_manifest" "test_user" {
+  count    = var.create_test_user ? 1 : 0
   provider = kubectl.operator
 
   yaml_body = yamlencode({
