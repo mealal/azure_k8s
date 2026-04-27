@@ -11,6 +11,10 @@ output "vnet_id" {
   value = azurerm_virtual_network.platform.id
 }
 
+output "vnet_name" {
+  value = azurerm_virtual_network.platform.name
+}
+
 output "aks_subnet_id" {
   value       = azurerm_subnet.aks_nodes.id
   description = "Subnet ID for AKS node NICs (nodeSNetID in the doc)."

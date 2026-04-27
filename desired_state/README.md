@@ -13,7 +13,7 @@ Deploy a multi-region AKS platform with MongoDB Ops Manager, cross-cluster Istio
 | openssl | 3.x | `openssl version` |
 | python | 3.x | `python --version` |
 
-All tools must be on PATH. On Windows with winget installs, see [Windows PATH workaround](#windows-path-workaround).
+All tools must be on PATH. If `terraform` or `helm` are installed somewhere non-standard, either symlink them onto PATH or pass their directories via `TERRAFORM_DIR` / `HELM_DIR` to `deploy.sh`, and set `helm_extra_path_dir` in `environments/multi-region-dev/terraform.tfvars` so Terraform's local-exec provisioners can find `helm`.
 
 ```bash
 az login
@@ -45,7 +45,7 @@ az account set --subscription "<YOUR_SUBSCRIPTION_ID>"
            VNet Peering (allow_forwarded_traffic)
 ```
 
-PRIMARY lives in AZ. If AZ goes down, TX operator promotes RO members.
+PRIMARY lives in AZ (2 of 3 voters). Loss of AZ breaks quorum and requires a manual `rs.reconfig({force:true})` per [`failover-runbook.md`](failover-runbook.md) — the operator does **not** auto-promote TX members.
 
 HTTPS-only: no HTTP listeners, no direct OM IP access. All external access via Traffic Manager FQDN through Application Gateways.
 
@@ -74,9 +74,8 @@ cd modules/istio-multicluster/certs/
 
 openssl genrsa -out root-key.pem 4096
 
-# Use // prefix in Git Bash to prevent MSYS path mangling
 openssl req -new -x509 -days 3650 -key root-key.pem \
-  -out root-cert.pem -subj "//O=cluster.local"
+  -out root-cert.pem -subj "/O=cluster.local"
 
 cp root-cert.pem ca-cert.pem
 cp root-key.pem  ca-key.pem
@@ -114,7 +113,12 @@ resource_group_name     = "rg-poc-tfstate"
 storage_account_name    = "stpoctfstXXXXXX"
 ```
 
-Save `resource_group_name`, `storage_account_name`, and `container_name`. Update the `terraform.tfvars` in each downstream stack with these values.
+Save `resource_group_name`, `storage_account_name`, and `container_name`. These feed into two places:
+
+- The `terraform init -backend-config=...` flags on every downstream stack (backend storage for state).
+- `tfstate_storage_account_name` / `tfstate_resource_group_name` in `terraform.tfvars` of `peering/` and `environments/multi-region-dev/` (used by their `data.terraform_remote_state` blocks to read foundation outputs).
+
+`deploy.sh` reads all three from `bootstrap/` output automatically, so manual edits are only needed if you apply stacks by hand.
 
 ---
 
@@ -199,7 +203,7 @@ terraform init \
 terraform apply -auto-approve
 ```
 
-**Expected duration: 25-35 minutes.** The longest part is `wait_for status.opsManager.phase = Running` (OM bootstrap takes 8-15 min after AppDB RS forms).
+**Expected duration: 35-50 minutes** on a green-field apply. The longest parts are `wait_for status.opsManager.phase = Running` (OM bootstrap, ~8-12 min), two Application Gateway creates (~7-8 min each in parallel), and the 5-min internal-LB wait.
 
 ### What happens during apply
 
@@ -210,8 +214,8 @@ terraform apply -auto-approve
 | Istio | ~2 min | CRDs, istiod, east-west gateways, remote secrets, cacerts |
 | MCK operator | ~1 min | Helm install, CA ConfigMap, operator CA patch, multi-cluster RBAC |
 | Ops Manager CR | ~10 min | AppDB RS forms cross-cluster via Istio, OM bootstraps, `wait_for` blocks until Running |
-| Internal LBs | ~3 min | Per-pod LoadBalancer services + 180s wait for Azure IP assignment |
-| App Gateways | ~7 min | Two Application Gateways (HTTPS, self-signed CA backend trust) |
+| Internal LBs | ~5 min | Per-pod LoadBalancer services + 300s `time_sleep` before reading the IP (covers Azure's p99 IP-assignment delay after the service-controller's RBAC cache settles) |
+| App Gateways | ~7-8 min each (parallel) | Two Application Gateways (HTTPS, self-signed CA backend trust) |
 | Traffic Manager | ~1 min | DNS profile + endpoints pointing to App GW public IPs |
 | test_rs | ~1 min | MongoDBMultiCluster CR + MongoDBUser (SCRAM) applied |
 
@@ -254,16 +258,21 @@ test-rs   Running
 
 ### Verify DR topology
 
+> TLS is on by default, so `mongosh` needs `--tls --tlsCAFile` — the AppDB CA PEM is mounted inside every pod at `/mongodb-automation/certs/ca-pem`.
+
 ```bash
 PW=$(kubectl -n mongodb get secret ops-manager-db-om-password \
   -o jsonpath='{.data.password}' | base64 -d)
 
 kubectl -n mongodb exec ops-manager-db-0-0 -c mongod -- \
-  mongosh --quiet -u mongodb-ops-manager -p "$PW" \
-  --authenticationDatabase admin --eval '
-    rs.conf().members.forEach(function(m) {
-      print(m.host.split(".")[0] + " pri=" + m.priority + " v=" + m.votes)
-    })'
+  mongosh --quiet \
+    --host ops-manager-db-0-0-svc.mongodb.svc.cluster.local --port 27017 \
+    -u mongodb-ops-manager -p "$PW" --authenticationDatabase admin \
+    --tls --tlsCAFile /mongodb-automation/certs/ca-pem \
+    --eval '
+      rs.conf().members.forEach(function(m) {
+        print(m.host.split(".")[0] + " pri=" + m.priority + " v=" + m.votes)
+      })'
 ```
 
 Expected:
@@ -281,8 +290,10 @@ PRIMARY should be one of the AZ members (pri=5).
 
 ```bash
 kubectl -n mongodb exec ops-manager-db-0-0 -c mongod -- \
-  mongosh --quiet --host ops-manager-db-1-0-svc.mongodb.svc.cluster.local \
-  --port 27017 --eval 'db.hello().ok'
+  mongosh --quiet \
+    --host ops-manager-db-1-0-svc.mongodb.svc.cluster.local --port 27017 \
+    --tls --tlsCAFile /mongodb-automation/certs/ca-pem \
+    --eval 'db.hello().ok'
 ```
 
 Expected: `1`
@@ -318,14 +329,20 @@ terraform destroy -auto-approve    # ~30 sec
 wait
 ```
 
-Bootstrap state storage (`rg-poc-tfstate`) is intentionally kept.
+The bootstrap resource group (default `rg-${prefix}-tfstate`) is intentionally kept; destroy it explicitly with `cd bootstrap && terraform destroy` when you're done.
 
-> **NetApp volumes are protected by `lifecycle { prevent_destroy = true }`.**
-> The first `destroy` pass on the multi-region-dev stack will fail with
-> `Instance cannot be destroyed` on `azurerm_netapp_volume.backup_tx[0]` /
-> `backup_az[0]`. This is intentional — snapshots live on these volumes.
-> To proceed, remove the `lifecycle` blocks from `environments/multi-region-dev/main.tf`,
-> re-run `terraform destroy`, then restore the blocks in git.
+> **Two-step guard on NetApp volume destroy.**
+>
+> 1. **Terraform lifecycle guard.** Both `azurerm_netapp_volume.backup_tx[0]` and `backup_az[0]` have `lifecycle { prevent_destroy = true }`. The first `terraform destroy` fails with `Instance cannot be destroyed`. Remove the two `lifecycle` blocks in `environments/multi-region-dev/main.tf`, then re-run destroy (and restore the blocks in git afterwards).
+>
+> 2. **Azure feature flag.** Even after step 1, Azure itself rejects NetApp volume deletion with `deleting NetApp Volume is not allowed due to prevent_volume_destruction feature flag`. Force-delete via the CLI before re-running terraform destroy:
+>    ```bash
+>    az netappfiles volume delete -g rg-poc-tx --account-name anf-poc-tx \
+>      --pool-name pool-backup-tx --name vol-backup-tx --yes --force-delete true
+>    az netappfiles volume delete -g rg-poc-az --account-name anf-poc-az \
+>      --pool-name pool-backup-az --name vol-backup-az --yes --force-delete true
+>    ```
+>    If `terraform destroy` still hangs on namespace finalizer deletion (we've seen this happen once the operator is gone), fall back to `az group delete -g rg-poc-az --yes` + `rg-poc-tx` — Terraform state becomes stale but the cloud-side cleanup is what you want.
 
 ---
 
@@ -370,11 +387,14 @@ export KUBECONFIG=/tmp/tx.kubeconfig
 PW=$(kubectl -n mongodb get secret ops-manager-db-om-password \
   -o jsonpath='{.data.password}' | base64 -d)
 kubectl -n mongodb exec ops-manager-db-0-0 -c mongod -- \
-  mongosh --quiet -u mongodb-ops-manager -p "$PW" \
-  --authenticationDatabase admin --eval '
-    rs.conf().members.forEach(function(m) {
-      print(m.host.split(".")[0] + " pri=" + m.priority + " v=" + m.votes)
-    })'
+  mongosh --quiet \
+    --host ops-manager-db-0-0-svc.mongodb.svc.cluster.local --port 27017 \
+    -u mongodb-ops-manager -p "$PW" --authenticationDatabase admin \
+    --tls --tlsCAFile /mongodb-automation/certs/ca-pem \
+    --eval '
+      rs.conf().members.forEach(function(m) {
+        print(m.host.split(".")[0] + " pri=" + m.priority + " v=" + m.votes)
+      })'
 ```
 
 Expected:
@@ -390,58 +410,30 @@ ops-manager-db-1-1-svc pri=5 v=1    # AZ (PRIMARY candidate)
 
 ## DR Failover
 
-### Lose TX (operator cluster)
+Full step-by-step procedures for restoring both the replica sets and the full dual-region topology after losing a cluster are in **[`failover-runbook.md`](failover-runbook.md)**. Two scenarios covered, each broken into three checkpointed stages:
 
-AZ has 2 voting members (majority of 3). PRIMARY stays in AZ. AppDB and test_rs continue serving. OM pods in AZ continue running.
+- **Scenario A — lose AZ (data cluster, operator survives):** quorum is lost (AZ held 2 of 3 votes), AppDB + test-rs go read-only. Force-reconfig survivors → remove AZ from CRs → rebuild AZ cluster and rejoin.
+- **Scenario B — lose TX (operator cluster):** quorum survives (AZ has 2 of 3 votes) so writes keep flowing. Verify backup daemon in AZ → redeploy operator to AZ with rotated SA tokens + OM admin key → rebuild TX and rejoin.
 
-**No action required** for data continuity. To restore full redundancy, rebuild TX infrastructure and re-apply Terraform.
+Both procedures target **no data loss** (RS data, OM application data) and minimize RPO for backup snapshots (bounded by the rsync interval, default 10 min).
 
-### Lose AZ (data cluster)
-
-TX has 1 voting member (no quorum). To recover:
-
-**Step 1 — Promote TX RO members to voting (force reconfig):**
+Quick reference — the core force-reconfig pattern used in both scenarios:
 
 ```bash
-export KUBECONFIG=/tmp/tx.kubeconfig
-
-# AppDB
-AGENT_PW=$(kubectl -n mongodb get secret ops-manager-db-agent-password \
-  -o jsonpath='{.data.password}' | base64 -d)
-
-kubectl -n mongodb exec ops-manager-db-0-0 -c mongod -- \
-  mongosh -u mms-automation-agent -p "$AGENT_PW" \
-  --authenticationDatabase admin --eval '
+# From any surviving AppDB pod, using the automation agent credentials
+AGENT_PW=$(kubectl -n mongodb get secret ops-manager-db-agent-password -o jsonpath='{.data.password}' | base64 -d)
+kubectl -n mongodb exec ops-manager-db-<SURV>-0 -c mongod -- mongosh --quiet \
+  -u mms-automation-agent -p "$AGENT_PW" --authenticationDatabase admin --eval '
     var cfg = rs.conf();
-    cfg.members.forEach(function(m) {
-      if (m.host.indexOf("db-0-") >= 0) {
-        m.priority = 5; m.votes = 1;
-      }
-    });
+    cfg.members = cfg.members.filter(m => m.host.indexOf("db-<LOST>-") === -1);
+    cfg.members.forEach(function(m) { m.priority = 5; m.votes = 1; });
+    cfg.version = cfg.version + 1;
     rs.reconfig(cfg, {force: true});'
+# <SURV> = surviving cluster index (0 = TX, 1 = AZ); <LOST> = the lost one.
+# force: true is required ONLY when quorum is lost. Do not use it otherwise.
 ```
 
-This promotes all TX members to voting (priority 5, votes 1). MongoDB elects a new PRIMARY from TX. `force: true` bypasses the "max 1 voting change" safety rule — required because AZ members are unreachable and quorum is lost.
-
-**Step 2 — Update Terraform to match:**
-
-In `modules/mongodb/ops-manager/main.tf`, swap the AppDB priorities:
-```hcl
-# TX (now primary)
-{ priority = "5", votes = 1 },
-{ priority = "5", votes = 1 },
-{ priority = "5", votes = 1 },
-
-# AZ (down, will rejoin as secondary)
-{ priority = "1", votes = 1 },
-{ priority = "1", votes = 1 },
-```
-
-Apply: `terraform apply -target=module.ops_manager`
-
-**Step 3 — When AZ recovers:**
-
-AZ members rejoin as secondaries. To restore the original DR layout (PRIMARY in AZ), reverse the priorities in Terraform and apply. MongoDB's priority takeover will move PRIMARY back to AZ automatically.
+See the runbook for the full sequence with verification checkpoints, Istio mesh pruning, MCK kubeconfig secret surgery, operator relocation and SA-token rotation, and the backup/rsync continuity checks.
 
 ### Changing votes on an existing RS
 
@@ -509,10 +501,10 @@ With self-signed TLS, OM agents can't verify the OM server cert when downloading
 ### Certificate rotation
 
 ```bash
-# Taint the CA to regenerate all certs on next apply
+# Force-replace the CA — all downstream leaf certs regenerate on the same apply.
+# (`terraform taint` is deprecated; use -replace instead.)
 cd environments/multi-region-dev/
-terraform taint 'module.mongodb_multicluster_operator.tls_self_signed_cert.ca[0]'
-terraform apply
+terraform apply -replace='module.mongodb_multicluster_operator.tls_self_signed_cert.ca[0]'
 ```
 
 MCK performs a rolling restart when cert secrets are updated.
@@ -527,12 +519,7 @@ Set `enable_tls = false` in `environments/multi-region-dev/main.tf` and re-apply
 
 Point-in-time (PIT) backup is enabled by default (`enable_backup = true`). Terraform configures everything automatically via the MongoDBOpsManager CRD — no manual OM UI steps needed.
 
-> **Region-pair limitation.** Azure NetApp Files cross-region replication is
-> not supported between `southcentralus` and `westus3` — they are not a paired
-> region set. This stack ships with an rsync daemon + CronJob over the Istio
-> mesh as the workaround. If you change the region pair to a supported one
-> (e.g. `southcentralus` ↔ `northcentralus`), replace rsync with native NetApp
-> replication (see "Cross-region design" below).
+> **Region-pair limitation.** Azure NetApp Files cross-region replication is not supported between `southcentralus` and `westus3`. This stack uses an rsync daemon + CronJob over the Istio mesh as the workaround — see [Cross-region design](#cross-region-design).
 
 ### Architecture
 
@@ -544,7 +531,7 @@ TX (southcentralus)                       AZ (westus3)
 │ /mongodb-backup      │   via Istio mesh │ /mongodb-backup      │
 │                      │                  │                      │
 │ OM Pod (NFS mount)   │                  │ OM Pod (NFS mount)   │
-│ Backup Daemon        │                  │                      │
+│ Backup Daemon (TX)   │                  │ Backup Daemon (AZ)   │
 │ rsync Daemon (873)   │                  │ rsync CronJob        │
 └──────────────────────┘                  └──────────────────────┘
          ↑
@@ -554,13 +541,16 @@ TX (southcentralus)                       AZ (westus3)
 ### Components
 
 - **Oplog store**: Configured via the OM Admin API to point at the existing AppDB. The `MongoDBOpsManager` CRD's `spec.backup.opLogStores[].mongodbResourceRef` only resolves a single-cluster `MongoDB` CRD, not `MongoDBMultiCluster`, so we can't reference AppDB declaratively — see [MCK CR status caveat](#mck-cr-status-caveat) below.
-- **Snapshot store**: Azure NetApp Files NFS volume in TX, mounted on OM pod + backup daemon
-- **AZ replica**: Separate NetApp NFS volume in AZ, kept in sync via rsync every 10 min
-- **rsync daemon**: Deployment in TX exposing NFS data on port 873 (reachable from AZ via Istio)
-- **rsync CronJob**: Runs in AZ every 10 min, pulls from TX rsync daemon, writes to AZ NFS
+- **Snapshot store**: one Azure NetApp Files NFS volume per region, mounted on that region's OM pod(s) and backup daemon pod(s). Both daemons advertise the same filesystem store (`fs-nfs-backup`, `/mongodb-backup`).
+- **Daemon assignment (deterministic)**: the TX daemon is labelled `PRIMARY`, the AZ daemon is labelled `STANDBY`, and the test-rs project is tagged `PRIMARY`. OM only assigns backup jobs to a daemon whose label matches the project's tag, so all snapshots land on the TX NetApp volume. The labels are set by `scripts/configure_fs_store.sh` after OM startup. Without this pinning OM tiebreaks on daemon-registration order — a race condition between the two clusters' StatefulSet rollouts — and the rsync CronJob (TX→AZ, with `--delete`) actively wipes the AZ snapshot whenever AZ wins the race. Fail over to AZ during TX loss by flipping the project's `tags` to `STANDBY` (see [`failover-runbook.md`](failover-runbook.md)).
+- **AZ replica**: AZ NetApp NFS volume kept in sync via rsync every 10 min from TX.
+- **rsync daemon**: Deployment in TX exposing NFS data on port 873 (reachable from AZ via Istio).
+- **rsync CronJob**: Runs in AZ every 10 min, pulls from TX rsync daemon, writes to AZ NFS.
 - **Snapshot schedule**: Defaults to daily snapshots, 7-day retention, 24-hour PIT window. Tunable via `backup_snapshot_interval_hours`, `backup_snapshot_retention_days`, `backup_pit_window_hours` in `terraform.tfvars`. Set via the OM Admin API, not the CRD.
 - **Filesystem store + oplog store + test-rs backup enable + snapshot schedule**: all applied in a single `data.external` Terraform call (`environments/multi-region-dev/main.tf:enable_test_rs_backup`) that shells out to `modules/mongodb/ops-manager/scripts/configure_fs_store.sh`. Runs on every `terraform apply` (data sources with no state are re-read each time), so toggling variables re-pushes the config.
-- **Backup daemon**: 1 pod in TX (operator cluster)
+- **Backup daemon (dual-region)**: One daemon pod per region by default. Configured via `spec.clusterSpecList[].backup.members` (count) and a top-level `spec.backup.statefulSet` that references a PVC named `backup-nfs`. Each cluster has its own `PersistentVolume` pointing at its local NetApp NFS IP, both bound to a PVC with the same name in the `mongodb` namespace — so the same CR spec works in both regions. Tunable via `tx_backup_members` / `az_backup_members` in the module. Running in both regions means backup jobs keep working after an operator-side failover: if TX is lost, the AZ daemon (in the remaining cluster) continues producing and serving snapshots from the rsync'd replica volume. See [`failover-runbook.md`](failover-runbook.md) for the full DR procedures.
+
+  **Why PV+PVC and not direct NFS or per-cluster `backup.statefulSet`:** MCK 1.6.x has a nil-pointer panic in `createBackupDaemonStatefulset.WithStsOverride` when the backup daemon STS is set per-cluster under `spec.clusterSpecList[].backup.statefulSet`. So the daemon STS must live at top level, which means both daemons get the same spec. Using a direct NFS volume with a DNS name doesn't work either because the kubelet (not the pod) resolves the NFS server, and it uses the node's system resolver, not cluster DNS. A region-scoped PV + namespace-scoped PVC with the same name is the clean abstraction: the PVC name is identical across clusters, but each cluster binds it to a PV that encodes the correct local NFS IP. Both NetApp volumes use the same `volume_path` (`/mongodb-backup`) for the same reason.
 
 ### Backup enablement sequencing
 
@@ -598,15 +588,16 @@ If that reports `statusName: STARTED`, backup is enabled regardless of what the 
 
 ### Cross-region design
 
-Azure NetApp Files cross-region replication is not supported between southcentralus and westus3 (not a paired region). Instead, each region has its own NetApp NFS volume with rsync-based replication:
+The rsync daemon + CronJob pair substitutes for Azure NetApp Files native cross-region replication (unavailable for the `southcentralus`/`westus3` pair — see the region-pair limit callout above). Direction: TX writes, AZ pulls.
 
-- **TX volume**: Primary, backup daemon writes snapshots here
-- **AZ volume**: Replica, rsync pulls data from TX every 10 min via Istio service mesh
-- Both OM pods mount their local NetApp volume at `/mongodb-backup` (per-cluster CRD `statefulSet` override)
+- **TX volume**: primary — backup daemon + OM pod mount it at `/mongodb-backup`, snapshots are written here.
+- **AZ volume**: replica — AZ backup daemon + OM pod mount it at `/mongodb-backup` too, kept current by the CronJob (default: every 10 min, see `backup.tf`).
+- **OM pod mount**: per-cluster `spec.clusterSpecList[i].statefulSet` override adds an inline NFS volume pointed at the local NetApp IP.
+- **Backup daemon mount**: top-level `spec.backup.statefulSet` references a PVC named `backup-nfs`. Each cluster has its own PV wrapping its local NetApp IP, both bound to the shared-name PVC. (See the Components section above for why this split exists.)
 
-For production with supported region pairs (e.g. southcentralus ↔ northcentralus):
-- Replace rsync with native NetApp cross-region replication (10-min async, managed by Azure)
-- Remove rsync daemon + CronJob
+For production with a supported region pair (e.g. `southcentralus` ↔ `northcentralus`):
+- Replace rsync with native ANF cross-region replication (async, ~10-min RPO, Azure-managed).
+- Delete `kubectl_manifest.rsync_daemon`, `rsync_service`, and `rsync_cronjob` resources in [modules/mongodb/ops-manager/backup.tf](modules/mongodb/ops-manager/backup.tf).
 
 ### Disabling backup
 
@@ -635,20 +626,20 @@ Set `enable_backup = false` in `environments/multi-region-dev/main.tf` and re-ap
 | `appdb_version` | `modules/mongodb/ops-manager/variables.tf` | AppDB MongoDB version |
 | `mongodb_version` | `modules/mongodb/multicluster-rs/variables.tf` | test_rs MongoDB version |
 
-### Windows PATH workaround
+### Tool location overrides
 
-On Windows with winget-installed tools, `terraform` and `helm` may not be on PATH in bash sessions.
+If `terraform` or `helm` live outside the default `PATH` in the shell that runs `deploy.sh`, point the script at them:
 
-**For deploy.sh**: Set environment variables before running:
 ```bash
-export TERRAFORM_DIR="/c/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/Hashicorp.Terraform_Microsoft.Winget.Source_8wekyb3d8bbwe"
-export HELM_DIR="/c/Users/<you>/AppData/Local/Microsoft/WinGet/Packages/Helm.Helm_Microsoft.Winget.Source_8wekyb3d8bbwe/windows-amd64"
+export TERRAFORM_DIR=/path/to/terraform/bin   # directory containing terraform
+export HELM_DIR=/path/to/helm/bin             # directory containing helm
 bash deploy.sh
 ```
 
-**For Terraform provisioners**: Set `helm_extra_path_dir` in `environments/multi-region-dev/terraform.tfvars`:
+Terraform's in-module local-exec provisioners shell out to `helm` as well. If the child shell inherits a PATH that doesn't include `helm`, set `helm_extra_path_dir` in `environments/multi-region-dev/terraform.tfvars`:
+
 ```hcl
-helm_extra_path_dir = "/c/Users/<you>/AppData/Local/.../Helm.Helm_.../windows-amd64"
+helm_extra_path_dir = "/path/to/helm/bin"
 ```
 
-If `terraform` and `helm` are already on PATH (e.g., Linux, macOS, or added to system PATH), no configuration is needed.
+No override is needed when `terraform` and `helm` are already on the system PATH.

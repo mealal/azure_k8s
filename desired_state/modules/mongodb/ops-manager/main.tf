@@ -40,11 +40,23 @@ locals {
           }
         }
       }
+      # OM pod clusterSpecList. Each entry sets:
+      #   - members: OM pod count in this region.
+      #   - backup.members: backup daemon pod count in this region.
+      #   - statefulSet: per-cluster OM pod override that mounts the region's
+      #     NetApp volume at /mongodb-backup.
+      # MCK 1.6.x has a nil-pointer panic in createBackupDaemonStatefulset's
+      # WithStsOverride merge if we put backup.statefulSet per-cluster — so the
+      # backup daemon STS override lives at top-level spec.backup.statefulSet
+      # (below). Per-region routing is handled by a headless Service named
+      # `backup-nfs` in each cluster (resources: kubernetes_service.backup_nfs_*)
+      # whose EndpointSlice points at the local NetApp IP. Both regions use the
+      # same NFS path `/mongodb-backup` (volume_path aligned on both volumes).
       clusterSpecList = [
         merge({
           clusterName = var.operator_cluster_name
           members     = var.tx_om_members
-          backup      = { members = 1 }
+          backup      = { members = var.enable_backup ? var.tx_backup_members : 0 }
         }, var.enable_backup ? {
           statefulSet = {
             spec = {
@@ -72,6 +84,7 @@ locals {
         merge({
           clusterName = var.member_cluster_name
           members     = var.az_om_members
+          backup      = { members = var.enable_backup ? var.az_backup_members : 0 }
         }, var.enable_backup ? {
           statefulSet = {
             spec = {
@@ -155,6 +168,14 @@ locals {
         tls               = { ca = "${var.om_name}-ca" }
       }
     } : {}, var.enable_backup ? {
+      # Top-level backup config:
+      #   - backup.statefulSet: mount spec applied to BOTH regions' daemons.
+      #     The NFS server is a DNS name (`backup-nfs.mongodb.svc.cluster.local`)
+      #     that resolves per-cluster via a headless Service + EndpointSlice
+      #     (created below) pointing at the local NetApp IP. This is the
+      #     workaround for the MCK 1.6.x per-cluster backup STS panic.
+      #   - Both NetApp volumes use the same volume_path (/mongodb-backup) so
+      #     a single `path` value works across regions.
       backup = {
         enabled = true
         headDB = {
@@ -177,9 +198,8 @@ locals {
               spec = {
                 volumes = [{
                   name = "backup-nfs"
-                  nfs = {
-                    server = var.backup_nfs_server_tx
-                    path   = var.backup_nfs_path_tx
+                  persistentVolumeClaim = {
+                    claimName = "backup-nfs"
                   }
                 }]
                 containers = [{
@@ -235,6 +255,124 @@ resource "kubectl_manifest" "peer_auth_member" {
   yaml_body = yamlencode(local.peer_authentication)
 }
 
+# -----------------------------------------------------------------------------
+# Per-cluster DNS alias for NFS server: `backup-nfs.mongodb.svc.cluster.local`
+# resolves to the LOCAL NetApp IP in each cluster. Used by the backup daemon's
+# top-level statefulSet override so a single NFS server name works across both
+# regions without hitting MCK 1.6.x's per-cluster backup STS panic.
+#
+# Headless Service (clusterIP: None) + manually-managed EndpointSlice means
+# DNS returns the EndpointSlice address directly (like an external-name-for-IP).
+# -----------------------------------------------------------------------------
+
+# -----------------------------------------------------------------------------
+# Per-cluster PV+PVC that wraps the local NetApp NFS volume. The PVC is named
+# `backup-nfs` in both clusters so the top-level spec.backup.statefulSet can
+# reference a single PVC name while each cluster binds it to its own NFS IP.
+#
+# Kubelet resolves the NFS mount target at the node level (not via cluster
+# DNS), so a Service/EndpointSlice-based alias cannot work. A PV encodes the
+# target IP directly, which is what kubelet needs.
+# -----------------------------------------------------------------------------
+
+resource "kubernetes_persistent_volume" "backup_nfs_operator" {
+  count    = var.enable_backup ? 1 : 0
+  provider = kubernetes.operator
+
+  metadata {
+    name = "backup-nfs-tx"
+  }
+  spec {
+    capacity = {
+      storage = "100Gi"
+    }
+    access_modes                     = ["ReadWriteMany"]
+    persistent_volume_reclaim_policy = "Retain"
+    storage_class_name               = ""
+    persistent_volume_source {
+      nfs {
+        server    = var.backup_nfs_server_tx
+        path      = var.backup_nfs_path_tx
+        read_only = false
+      }
+    }
+    claim_ref {
+      name      = "backup-nfs"
+      namespace = var.namespace
+    }
+  }
+}
+
+resource "kubernetes_persistent_volume_claim" "backup_nfs_operator" {
+  count    = var.enable_backup ? 1 : 0
+  provider = kubernetes.operator
+
+  metadata {
+    name      = "backup-nfs"
+    namespace = var.namespace
+  }
+  spec {
+    access_modes       = ["ReadWriteMany"]
+    storage_class_name = ""
+    volume_name        = kubernetes_persistent_volume.backup_nfs_operator[0].metadata[0].name
+    resources {
+      requests = {
+        storage = "100Gi"
+      }
+    }
+  }
+  wait_until_bound = false
+}
+
+resource "kubernetes_persistent_volume" "backup_nfs_member" {
+  count    = var.enable_backup ? 1 : 0
+  provider = kubernetes.member
+
+  metadata {
+    name = "backup-nfs-az"
+  }
+  spec {
+    capacity = {
+      storage = "100Gi"
+    }
+    access_modes                     = ["ReadWriteMany"]
+    persistent_volume_reclaim_policy = "Retain"
+    storage_class_name               = ""
+    persistent_volume_source {
+      nfs {
+        server    = var.backup_nfs_server_az
+        path      = var.backup_nfs_path_az
+        read_only = false
+      }
+    }
+    claim_ref {
+      name      = "backup-nfs"
+      namespace = var.namespace
+    }
+  }
+}
+
+resource "kubernetes_persistent_volume_claim" "backup_nfs_member" {
+  count    = var.enable_backup ? 1 : 0
+  provider = kubernetes.member
+
+  metadata {
+    name      = "backup-nfs"
+    namespace = var.namespace
+  }
+  spec {
+    access_modes       = ["ReadWriteMany"]
+    storage_class_name = ""
+    volume_name        = kubernetes_persistent_volume.backup_nfs_member[0].metadata[0].name
+    resources {
+      requests = {
+        storage = "100Gi"
+      }
+    }
+  }
+  wait_until_bound = false
+}
+
 resource "kubectl_manifest" "ops_manager" {
   provider         = kubectl.operator
   yaml_body        = yamlencode(local.ops_manager_cr)
@@ -260,5 +398,7 @@ resource "kubectl_manifest" "ops_manager" {
     kubernetes_secret.om_cert,
     kubernetes_secret.appdb_cert,
     kubernetes_config_map.appdb_ca,
+    kubernetes_persistent_volume_claim.backup_nfs_operator,
+    kubernetes_persistent_volume_claim.backup_nfs_member,
   ]
 }

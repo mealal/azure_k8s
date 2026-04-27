@@ -8,7 +8,3 @@ output "rs_namespace" {
   value       = var.namespace
 }
 
-output "om_org_id" {
-  description = "OM organization ID discovered during deploy."
-  value       = data.external.om_org.result["org_id"]
-}

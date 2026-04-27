@@ -20,11 +20,6 @@ variable "aks_name" {
   type        = string
 }
 
-variable "aks_host" {
-  description = "AKS API server FQDN — used as a stable cluster identifier in null_resource triggers." # aksHost
-  type        = string
-}
-
 variable "aks_id" {
   description = "AKS resource ID. Used as a depends_on anchor on the cluster module."
   type        = string
@@ -35,27 +30,10 @@ variable "subscription_id" {
   type        = string
 }
 
-variable "tenant_id" {
-  description = "Azure AD tenant ID."
-  type        = string
-}
-
-variable "use_az_cli_auth" {
-  description = "When true, the local-exec provisioners assume the operator already ran `az login` (interactive). When false, they expect SPN env vars (ARM_CLIENT_ID/SECRET)."
-  type        = bool
-  default     = true
-}
-
 variable "run_from_local" {
   description = "True if running from a Windows shell — switches the local-exec interpreter to PowerShell." # runFromLocal
   type        = bool
   default     = false
-}
-
-variable "depends_on_token" {
-  description = "Opaque string used to force evaluation order between modules." # dependson
-  type        = string
-  default     = ""
 }
 
 variable "extra_path_dirs" {
@@ -147,12 +125,6 @@ variable "enable_istio" {
   description = "Install Istio (istio-base + istiod + istio-ingress) from vendored charts." # enableIstio
   type        = bool
   default     = false
-}
-
-variable "istio_version" {
-  description = "Vendored Istio chart version. Must match the chart copies under modules/provisioner/charts." # istioVersion
-  type        = string
-  default     = "1.24.2"
 }
 
 variable "istio_min_replica_count" {
@@ -334,12 +306,3 @@ variable "extra_ingress_gateways" {
   default = []
 }
 
-# -----------------------------------------------------------------------------
-# Common
-# -----------------------------------------------------------------------------
-
-variable "tags" {
-  description = "Tags for any Azure resources created by this module."
-  type        = map(string)
-  default     = {}
-}

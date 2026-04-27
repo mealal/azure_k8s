@@ -46,18 +46,6 @@ variable "operator_host" {
   type        = string
 }
 
-variable "operator_client_certificate" {
-  description = "Base64 client certificate for the TX admin kubeconfig."
-  type        = string
-  sensitive   = true
-}
-
-variable "operator_client_key" {
-  description = "Base64 client key for the TX admin kubeconfig."
-  type        = string
-  sensitive   = true
-}
-
 variable "operator_cluster_ca_certificate" {
   description = "Base64 CA certificate for the TX admin kubeconfig."
   type        = string
@@ -67,18 +55,6 @@ variable "operator_cluster_ca_certificate" {
 variable "member_host" {
   description = "AZ (member) cluster API server URL (from module.aks_az.host)."
   type        = string
-}
-
-variable "member_client_certificate" {
-  description = "Base64 client certificate for the AZ admin kubeconfig."
-  type        = string
-  sensitive   = true
-}
-
-variable "member_client_key" {
-  description = "Base64 client key for the AZ admin kubeconfig."
-  type        = string
-  sensitive   = true
 }
 
 variable "member_cluster_ca_certificate" {

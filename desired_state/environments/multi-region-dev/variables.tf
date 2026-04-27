@@ -2,11 +2,6 @@ variable "subscription_id" {
   type = string
 }
 
-variable "tenant_id" {
-  type    = string
-  default = "6c591104-e47e-466b-84fd-af3337c3e4ac"
-}
-
 variable "prefix" {
   type    = string
   default = "poc"

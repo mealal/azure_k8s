@@ -18,11 +18,24 @@ if ! command -v helm >/dev/null 2>&1; then
 fi
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Read bootstrap outputs
+# Pre-populate the helm repository cache that the Terraform helm provider
+# reads. The provider uses the same local cache as the helm CLI; on a fresh
+# shell session that cache may be empty, which makes helm_release fail with
+# "no cached repo found". Running `helm repo add` + `update` fixes it.
+echo "=== Ensuring helm repo cache is populated ==="
+helm repo add mongodb https://mongodb.github.io/helm-charts >/dev/null 2>&1 || true
+helm repo add istio   https://istio-release.storage.googleapis.com/charts >/dev/null 2>&1 || true
+helm repo update >/dev/null
+
+# Read bootstrap outputs (resource group, storage account, container are all
+# dynamic — the bootstrap prefix may change and the storage account name has a
+# random suffix).
 SA=$(cd "$DIR/bootstrap" && terraform output -raw storage_account_name)
-BACKEND="-backend-config=resource_group_name=rg-poc-tfstate -backend-config=storage_account_name=$SA -backend-config=container_name=tfstate"
-SA_VAR="-var=tfstate_storage_account_name=$SA"
-echo "Using storage account: $SA"
+RG=$(cd "$DIR/bootstrap" && terraform output -raw resource_group_name)
+CONTAINER=$(cd "$DIR/bootstrap" && terraform output -raw container_name)
+BACKEND="-backend-config=resource_group_name=$RG -backend-config=storage_account_name=$SA -backend-config=container_name=$CONTAINER"
+SA_VAR="-var=tfstate_storage_account_name=$SA -var=tfstate_resource_group_name=$RG -var=tfstate_container_name=$CONTAINER"
+echo "Using storage: $RG/$SA/$CONTAINER"
 
 echo ""
 echo "=== Foundations (parallel) ==="

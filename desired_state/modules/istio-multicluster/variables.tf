@@ -6,11 +6,6 @@
 # east-west gateway. Cross-cluster secrets are written after both are up.
 # =============================================================================
 
-variable "subscription_id" {
-  description = "Azure subscription ID (same for both clusters in this POC)."
-  type        = string
-}
-
 variable "mesh_id" {
   description = "Istio mesh ID shared by both clusters."
   type        = string
@@ -21,12 +16,6 @@ variable "trust_domain" {
   description = "Istio SPIFFE trust domain — must match across all clusters for cross-cluster mTLS."
   type        = string
   default     = "cluster.local"
-}
-
-variable "extra_path_dirs" {
-  description = "Colon-separated directories prepended to PATH in local-exec (for winget helm)."
-  type        = string
-  default     = ""
 }
 
 variable "cacerts_dir" {
@@ -59,23 +48,8 @@ variable "az_cluster_name" {
   type        = string
 }
 
-variable "az_rg_name" {
-  description = "Azure resource group containing the Arizona AKS cluster."
-  type        = string
-}
-
 variable "az_aks_name" {
   description = "AKS resource name for the Arizona cluster."
-  type        = string
-}
-
-variable "az_aks_id" {
-  description = "AKS resource ID for Arizona — triggers re-run when cluster is replaced."
-  type        = string
-}
-
-variable "az_aks_host" {
-  description = "Arizona AKS API server FQDN — used as stable trigger identifier."
   type        = string
 }
 
@@ -94,23 +68,8 @@ variable "tx_cluster_name" {
   type        = string
 }
 
-variable "tx_rg_name" {
-  description = "Azure resource group containing the Texas AKS cluster."
-  type        = string
-}
-
 variable "tx_aks_name" {
   description = "AKS resource name for the Texas cluster."
-  type        = string
-}
-
-variable "tx_aks_id" {
-  description = "AKS resource ID for Texas — triggers re-run when cluster is replaced."
-  type        = string
-}
-
-variable "tx_aks_host" {
-  description = "Texas AKS API server FQDN — used as stable trigger identifier."
   type        = string
 }
 

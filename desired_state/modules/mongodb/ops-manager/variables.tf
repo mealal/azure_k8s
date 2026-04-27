@@ -165,6 +165,18 @@ variable "enable_backup" {
   default     = false
 }
 
+variable "tx_backup_members" {
+  description = "Number of backup daemon pods in TX (operator cluster). Each daemon mounts the TX NetApp volume."
+  type        = number
+  default     = 1
+}
+
+variable "az_backup_members" {
+  description = "Number of backup daemon pods in AZ (member cluster). Each daemon mounts the AZ NetApp volume (rsync replica of TX)."
+  type        = number
+  default     = 1
+}
+
 variable "backup_head_db_storage" {
   description = "Storage size for backup daemon head database (metadata for queryable restores)."
   type        = string

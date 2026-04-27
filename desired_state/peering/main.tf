@@ -49,7 +49,7 @@ data "terraform_remote_state" "tx" {
 locals {
   az_rg        = data.terraform_remote_state.az.outputs.resource_group_name
   az_vnet_id   = data.terraform_remote_state.az.outputs.vnet_id
-  az_vnet_name = element(split("/", local.az_vnet_id), length(split("/", local.az_vnet_id)) - 1)
+  az_vnet_name = data.terraform_remote_state.az.outputs.vnet_name
 
   tx_rg        = data.terraform_remote_state.tx.outputs.resource_group_name
   tx_vnet_id   = data.terraform_remote_state.tx.outputs.vnet_id

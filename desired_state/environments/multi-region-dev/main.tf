@@ -189,11 +189,8 @@ module "provisioner_az" {
   rg_name         = data.terraform_remote_state.foundation_az.outputs.resource_group_name
   aks_name        = module.aks_az.aks_name
   aks_id          = module.aks_az.aks_id
-  aks_host        = module.aks_az.fqdn
   subscription_id = var.subscription_id
-  tenant_id       = var.tenant_id
 
-  use_az_cli_auth = true
   run_from_local  = false
   extra_path_dirs = var.helm_extra_path_dir
 
@@ -205,8 +202,6 @@ module "provisioner_az" {
   enable_gw_cert         = false
   enable_default_gw      = false
   aks_ro_group           = ""
-
-  tags = local.common_tags
 }
 
 module "provisioner_tx" {
@@ -221,11 +216,8 @@ module "provisioner_tx" {
   rg_name         = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
   aks_name        = module.aks_tx.aks_name
   aks_id          = module.aks_tx.aks_id
-  aks_host        = module.aks_tx.fqdn
   subscription_id = var.subscription_id
-  tenant_id       = var.tenant_id
 
-  use_az_cli_auth = true
   run_from_local  = false
   extra_path_dirs = var.helm_extra_path_dir
 
@@ -237,8 +229,6 @@ module "provisioner_tx" {
   enable_gw_cert         = false
   enable_default_gw      = false
   aks_ro_group           = ""
-
-  tags = local.common_tags
 }
 
 # -----------------------------------------------------------------------------
@@ -265,12 +255,8 @@ module "mongodb_multicluster_operator" {
   operator_chart_version = "1.6.0"
 
   operator_host                   = module.aks_tx.host
-  operator_client_certificate     = module.aks_tx.client_certificate
-  operator_client_key             = module.aks_tx.client_key
   operator_cluster_ca_certificate = module.aks_tx.cluster_ca_certificate
   member_host                     = module.aks_az.host
-  member_client_certificate       = module.aks_az.client_certificate
-  member_client_key               = module.aks_az.client_key
   member_cluster_ca_certificate   = module.aks_az.cluster_ca_certificate
 
   enable_tls = true
@@ -424,9 +410,13 @@ resource "kubectl_manifest" "om_az_ext" {
   depends_on = [module.ops_manager]
 }
 
-# Wait for Azure internal LB IP assignment (~2-3 min after service creation)
+# Wait for Azure internal LB IP assignment. Observed 2-6 min depending on
+# service-controller cache freshness after the RBAC grant settles; 300s
+# covers the p99 case. If this still times out, the downstream data source
+# reads return an empty list and terraform errors "Invalid index". In that
+# case, terraform apply again; the data source re-reads with current state.
 resource "time_sleep" "wait_for_lb" {
-  create_duration = "180s"
+  create_duration = "300s"
   depends_on      = [kubectl_manifest.om_tx_ext, kubectl_manifest.om_az_ext]
 }
 
@@ -656,7 +646,7 @@ resource "azurerm_netapp_volume" "backup_az" {
   resource_group_name = data.terraform_remote_state.foundation_az.outputs.resource_group_name
   account_name        = azurerm_netapp_account.backup_az[0].name
   pool_name           = azurerm_netapp_pool.backup_az[0].name
-  volume_path         = "mongodb-backup-az"
+  volume_path         = "mongodb-backup"
   service_level       = "Standard"
   subnet_id           = data.terraform_remote_state.foundation_az.outputs.netapp_subnet_id
   storage_quota_in_gb = var.backup_netapp_volume_gb
@@ -701,24 +691,15 @@ module "istio_multicluster" {
     kubectl.tx    = kubectl.tx
   }
 
-  subscription_id = var.subscription_id
-  extra_path_dirs = var.helm_extra_path_dir
-
   mesh_id      = "mesh1"
   trust_domain = "cluster.local"
 
   az_cluster_name = local.cluster_az
-  az_rg_name      = data.terraform_remote_state.foundation_az.outputs.resource_group_name
   az_aks_name     = module.aks_az.aks_name
-  az_aks_id       = module.aks_az.aks_id
-  az_aks_host     = module.aks_az.fqdn
   az_network      = "network-az"
 
   tx_cluster_name = local.cluster_tx
-  tx_rg_name      = data.terraform_remote_state.foundation_tx.outputs.resource_group_name
   tx_aks_name     = module.aks_tx.aks_name
-  tx_aks_id       = module.aks_tx.aks_id
-  tx_aks_host     = module.aks_tx.fqdn
   tx_network      = "network-tx"
 
   az_kube_admin_config_raw = module.aks_az.kube_admin_config_raw
