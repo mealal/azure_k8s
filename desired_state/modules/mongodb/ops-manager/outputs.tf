@@ -24,8 +24,11 @@ output "tls_cert_prefix" {
 }
 
 output "rs_ca_configmap_names" {
-  description = "Map of RS name → CA ConfigMap name for downstream modules."
-  value       = { for name in var.rs_names : name => "${name}-ca" if var.enable_tls }
+  description = "Map of RS / sharded-cluster name → CA ConfigMap name for downstream modules."
+  value = var.enable_tls ? merge(
+    { for name in var.rs_names : name => "${name}-ca" },
+    { for sc in var.sharded_clusters : sc.name => "${sc.name}-ca" },
+  ) : {}
 }
 
 output "ca_cert_pem" {

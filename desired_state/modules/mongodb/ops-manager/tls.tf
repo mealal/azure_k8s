@@ -261,3 +261,98 @@ resource "kubernetes_config_map" "rs_ca" {
     "mms-ca.crt" = var.ca_cert_pem
   }
 }
+
+# -----------------------------------------------------------------------------
+# Sharded cluster certs — MCK wants per-component (config + mongos + per-shard).
+#
+# Build a flat map keyed by "<rs>/<component>" so we can use a single set of
+# resources with for_each. Components:
+#   - "config"  → <prefix>-<rs>-config-cert
+#   - "mongos"  → <prefix>-<rs>-mongos-cert
+#   - "0", "1", ..., "<shard_count-1>" → <prefix>-<rs>-<i>-cert
+# -----------------------------------------------------------------------------
+
+locals {
+  sharded_cert_components = var.enable_tls ? merge([
+    for sc in var.sharded_clusters : merge(
+      {
+        "${sc.name}/config" = { rs = sc.name, suffix = "config" },
+        "${sc.name}/mongos" = { rs = sc.name, suffix = "mongos" },
+      },
+      {
+        for i in range(sc.shard_count) :
+        "${sc.name}/${i}" => { rs = sc.name, suffix = tostring(i) }
+      }
+    )
+  ]...) : {}
+
+  sharded_ca_names = var.enable_tls ? toset([for sc in var.sharded_clusters : sc.name]) : toset([])
+}
+
+resource "tls_private_key" "sharded" {
+  for_each  = local.sharded_cert_components
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_cert_request" "sharded" {
+  for_each        = local.sharded_cert_components
+  private_key_pem = tls_private_key.sharded[each.key].private_key_pem
+
+  subject {
+    common_name  = "*.${var.namespace}.svc.cluster.local"
+    organization = var.tls_organization
+  }
+
+  dns_names = [
+    "*.${var.namespace}.svc.cluster.local",
+  ]
+}
+
+resource "tls_locally_signed_cert" "sharded" {
+  for_each           = local.sharded_cert_components
+  cert_request_pem   = tls_cert_request.sharded[each.key].cert_request_pem
+  ca_private_key_pem = var.ca_private_key_pem
+  ca_cert_pem        = var.ca_cert_pem
+
+  validity_period_hours = var.tls_validity_hours
+
+  allowed_uses = [
+    "digital_signature",
+    "key_encipherment",
+    "server_auth",
+    "client_auth",
+  ]
+}
+
+resource "kubernetes_secret" "sharded_cert" {
+  for_each = local.sharded_cert_components
+  provider = kubernetes.operator
+
+  metadata {
+    name      = "${var.tls_cert_prefix}-${each.value.rs}-${each.value.suffix}-cert"
+    namespace = var.namespace
+  }
+
+  type = "kubernetes.io/tls"
+
+  data = {
+    "tls.crt" = tls_locally_signed_cert.sharded[each.key].cert_pem
+    "tls.key" = tls_private_key.sharded[each.key].private_key_pem
+  }
+}
+
+resource "kubernetes_config_map" "sharded_ca" {
+  for_each = local.sharded_ca_names
+  provider = kubernetes.operator
+
+  metadata {
+    name      = "${each.key}-ca"
+    namespace = var.namespace
+  }
+
+  data = {
+    "ca-pem"     = var.ca_cert_pem
+    "mms-ca.crt" = var.ca_cert_pem
+  }
+}

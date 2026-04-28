@@ -254,9 +254,26 @@ variable "tls_validity_hours" {
 }
 
 variable "rs_names" {
-  description = "Downstream MongoDBMultiCluster CR names that need cert secrets. Each gets <prefix>-<name>-cert secret + <name>-ca ConfigMap."
+  description = "Downstream MongoDBMultiCluster CR names (ReplicaSet type) that need cert secrets. Each gets <prefix>-<name>-cert secret + <name>-ca ConfigMap."
   type        = list(string)
   default     = []
+}
+
+variable "sharded_clusters" {
+  description = <<-EOT
+    Downstream sharded cluster CRs that need cert secrets. MCK requires
+    one cert per component (config server RS, mongos pool, each shard RS),
+    not a single cluster-wide cert. For each entry, the module generates:
+      - <prefix>-<name>-config-cert       (config server RS)
+      - <prefix>-<name>-mongos-cert       (mongos)
+      - <prefix>-<name>-<i>-cert          (one per shard, 0..shard_count-1)
+      - <name>-ca                         (shared CA ConfigMap)
+  EOT
+  type = list(object({
+    name        = string
+    shard_count = number
+  }))
+  default = []
 }
 
 variable "ca_cert_pem" {

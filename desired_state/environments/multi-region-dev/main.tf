@@ -298,7 +298,10 @@ module "ops_manager" {
   az_appdb_members = 2
 
   enable_tls         = true
-  rs_names           = ["test-rs"]
+  rs_names = ["test-rs"]
+  sharded_clusters = [
+    { name = "test-sharded", shard_count = 1 },
+  ]
   ca_cert_pem        = module.mongodb_multicluster_operator.ca_cert_pem
   ca_private_key_pem = module.mongodb_multicluster_operator.ca_private_key_pem
 
@@ -503,6 +506,51 @@ module "test_rs" {
   enable_tls            = module.ops_manager.om_tls_enabled
   tls_cert_prefix       = module.ops_manager.tls_cert_prefix
   tls_ca_configmap_name = try(module.ops_manager.rs_ca_configmap_names["test-rs"], "")
+
+  depends_on = [module.appgw_tx, module.appgw_az, azurerm_traffic_manager_azure_endpoint.tx, azurerm_traffic_manager_azure_endpoint.az]
+}
+
+# -----------------------------------------------------------------------------
+# Phase H.2 — Multi-cluster sharded cluster (same DR topology pattern as test-rs)
+#
+# POC sizing: 1 shard, smaller member counts (TX=2, AZ=1 per shard / config),
+# 1 mongos per cluster — keeps the additional pod footprint inside the
+# Standard_D4s_v4 / 16 GiB single-node-pool budget alongside OM, AppDB,
+# test-rs, MCK, Istio, and the backup daemons. Production sizing should:
+#   - bump shard_count to N (one mongo data set per shard partition)
+#   - restore the canonical TX=3 (1 SEC + 2 RO) / AZ=2 split
+#   - move to a multi-node pool first (sharded clusters with RS=5 per shard
+#     plus 5-member config server overflow a single 16 GiB node).
+# -----------------------------------------------------------------------------
+
+module "test_sharded" {
+  source = "../../modules/mongodb/multicluster-sharded"
+
+  providers = {
+    kubernetes.operator = kubernetes.tx
+    kubernetes.member   = kubernetes.az
+    kubectl.operator    = kubectl.tx
+  }
+
+  operator_cluster_name = local.cluster_tx
+  member_cluster_name   = local.cluster_az
+
+  rs_name     = "test-sharded"
+  shard_count = 1
+
+  tx_shard_members  = 2
+  az_shard_members  = 1
+  tx_config_members = 2
+  az_config_members = 1
+  tx_mongos_count   = 1
+  az_mongos_count   = 1
+
+  om_applied_anchor = module.ops_manager.om_id
+  om_url            = "https://${azurerm_traffic_manager_profile.om.fqdn}"
+
+  enable_tls            = module.ops_manager.om_tls_enabled
+  tls_cert_prefix       = module.ops_manager.tls_cert_prefix
+  tls_ca_configmap_name = try(module.ops_manager.rs_ca_configmap_names["test-sharded"], "")
 
   depends_on = [module.appgw_tx, module.appgw_az, azurerm_traffic_manager_azure_endpoint.tx, azurerm_traffic_manager_azure_endpoint.az]
 }
